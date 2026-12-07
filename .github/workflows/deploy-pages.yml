@@ -35,7 +35,7 @@ jobs:
 
       - name: Build client for GitHub Pages
         env:
-          VITE_BASE_PATH: /${{ github.event.repository.name }}/
+          VITE_BASE_PATH: "/"
         run: npm run build:client && cp client/dist/index.html client/dist/404.html
 
       - name: Upload artifact

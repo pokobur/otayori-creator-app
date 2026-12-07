@@ -6,11 +6,8 @@ import tailwindcss from "@tailwindcss/vite";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-export default defineConfig(({ command }) => ({
-  base:
-    command === "build"
-      ? (process.env.VITE_BASE_PATH ?? "/otayori-creator-app/")
-      : "/",
+export default defineConfig(() => ({
+  base: process.env.VITE_BASE_PATH ?? "/",
   root: path.resolve(__dirname, "client"),
   plugins: [react(), tailwindcss()],
   build: {
