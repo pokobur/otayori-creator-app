@@ -1,0 +1,40 @@
+# ============================================================
+# 除外リスト（重要）
+# APIキー・DB・アップロードバイナリ・環境変数・秘密ファイルは
+# リポジトリに絶対に含めないこと。
+# ============================================================
+
+# ローカルDB（APIキー保存先だったSQLiteファイル群）
+app.db
+app.db-shm
+app.db-wal
+*.db
+*.db-shm
+*.db-wal
+
+# 環境変数・ローカル設定ファイル
+.env
+.env.*
+!.env.example
+*.local
+
+# Firebase ローカルキャッシュ・デバッグログ
+.firebase/
+firebase-debug.log
+firebase-debug.*.log
+
+# アップロードされた写真などのバイナリ保存領域
+blobs/
+
+# ビルド成果物・依存パッケージ・キャッシュ
+.space-build/
+.space-build-cvm/
+node_modules/
+functions/node_modules/
+functions/lib/
+.bun-cache/
+client/dist/
+client/dist-cvm/
+server/dist/
+.tsbuildinfo
+client/.tsbuildinfo.client

@@ -1,0 +1,404 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Authentication: Firebase Auth (Email/Password). No anonymous users,
+    // no roles, no invites, no collaborative editing. Each user owns and
+    // accesses only documents under /users/{uid}/... where
+    // request.auth.uid == uid.
+    //
+    // Collection: /users/{uid}/settings/{docId}
+    // Document ID: 'main'
+    // Fields:
+    //   - facilityName: string (optional, size <= 60)
+    //   - contactText: string (optional, size <= 300)
+    //   - usePhotos: bool (optional)
+    //   - aiProvider: string (optional, in ['', 'gemini', 'openai'])
+    //   - aiModel: string (optional, size <= 100)
+    //   - updatedAt: int (required, >= 0)
+    //   (NOTE: aiApiKey is strictly forbidden in this collection.)
+    //
+    // Collection: /users/{uid}/counters/{docId}
+    // Document ID: 'main'
+    // Fields (at least one required; all int >= 0):
+    //   - issue, template, memo, photo, event, birthday
+    //
+    // Collection: /users/{uid}/templates/{templateId}
+    // Fields (all required):
+    //   - id: int (> 0, immutable)
+    //   - name: string (1..60)
+    //   - headerTitle: string (0..80)
+    //   - theme: string in ['green', 'blue', 'orange', 'pink']
+    //   - orientation: string in ['portrait', 'landscape']
+    //   - pagePreset: string in ['phone-portrait', 'a4-portrait', 'b5-portrait',
+    //       'a4-landscape', 'wide-landscape', 'b5-landscape', 'custom']
+    //   - customWidthMm: int (80..420)
+    //   - customHeightMm: int (80..420)
+    //   - blocks: list (size <= 20)
+    //   - createdAt: int (>= 0, immutable)
+    //   - updatedAt: int (>= 0)
+    //
+    // Collection: /users/{uid}/issues/{issueId}
+    // Fields (all required):
+    //   - id: int (> 0, immutable)
+    //   - year: int (2020..2100)
+    //   - month: int (1..12)
+    //   - issueLabel: string (0..40)
+    //   - publishDate: string (0..40)
+    //   - heading: string (0..80)
+    //   - mainText: string (0..20000)
+    //   - noticeText: string (0..5000)
+    //   - requestText: string (0..5000)
+    //   - messageText: string (0..2000)
+    //   - templateId: null | int (> 0)
+    //   - createdAt: int (>= 0, immutable)
+    //   - updatedAt: int (>= 0)
+    //
+    // Collection: /users/{uid}/memos/{memoId}
+    // Fields (all required):
+    //   - id: int (> 0, immutable)
+    //   - issueId: int (> 0, immutable)
+    //   - text: string (1..500)
+    //   - itemDate: string (0..20)
+    //   - assignedBlock: null | string in ['main', 'notice', 'request', 'message']
+    //   - createdAt: int (>= 0, immutable)
+    //
+    // Collection: /users/{uid}/photos/{photoId}
+    // Fields (all required):
+    //   - id: int (> 0, immutable)
+    //   - issueId: int (> 0, immutable)
+    //   - storagePath: string (1..500, immutable)
+    //   - mimeType: string (1..100, immutable)
+    //   - caption: string (0..200)
+    //   - itemDate: string (0..20)
+    //   - createdAt: int (>= 0, immutable)
+    //
+    // Collection: /users/{uid}/events/{eventId}
+    // Fields (all required):
+    //   - id: int (> 0, immutable)
+    //   - issueId: int (> 0, immutable)
+    //   - date: string (1..20)
+    //   - title: string (1..120)
+    //   - createdAt: int (>= 0, immutable)
+    //
+    // Collection: /users/{uid}/birthdays/{birthdayId}
+    // Fields (all required):
+    //   - id: int (> 0, immutable)
+    //   - name: string (1..40)
+    //   - month: int (1..12)
+    //   - day: int (1..31)
+    //   - createdAt: int (>= 0, immutable)
+    //
+    // Collection: /private_ai_secrets/{docId}
+    //   - Admin SDK / Cloud Functions only; completely denied to client SDKs.
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    function hasExactFields(data, fields) {
+      return data.keys().hasAll(fields) && data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isIntInRange(val, minVal, maxVal) {
+      return val is int && val >= minVal && val <= maxVal;
+    }
+
+    function isNonNegativeInt(val) {
+      return val is int && val >= 0;
+    }
+
+    function isPositiveInt(val) {
+      return val is int && val > 0;
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ===============================================================
+
+    function isValidSettings(data) {
+      return data.keys().hasOnly([
+          'facilityName',
+          'contactText',
+          'usePhotos',
+          'aiProvider',
+          'aiModel',
+          'updatedAt'
+        ])
+        && data.keys().hasAll(['updatedAt'])
+        && !('aiApiKey' in data)
+        && isNonNegativeInt(data.updatedAt)
+        && (!('facilityName' in data) || isValidString(data.facilityName, 0, 60))
+        && (!('contactText' in data) || isValidString(data.contactText, 0, 300))
+        && (!('usePhotos' in data) || data.usePhotos is bool)
+        && (!('aiProvider' in data) || (data.aiProvider is string && data.aiProvider in ['', 'gemini', 'openai']))
+        && (!('aiModel' in data) || isValidString(data.aiModel, 0, 100));
+    }
+
+    function isValidCounters(data) {
+      return data.keys().hasOnly([
+          'issue',
+          'template',
+          'memo',
+          'photo',
+          'event',
+          'birthday'
+        ])
+        && data.keys().size() >= 1
+        && (!('issue' in data) || isNonNegativeInt(data.issue))
+        && (!('template' in data) || isNonNegativeInt(data.template))
+        && (!('memo' in data) || isNonNegativeInt(data.memo))
+        && (!('photo' in data) || isNonNegativeInt(data.photo))
+        && (!('event' in data) || isNonNegativeInt(data.event))
+        && (!('birthday' in data) || isNonNegativeInt(data.birthday));
+    }
+
+    function isValidTemplate(data) {
+      return hasExactFields(data, [
+          'id',
+          'name',
+          'headerTitle',
+          'theme',
+          'orientation',
+          'pagePreset',
+          'customWidthMm',
+          'customHeightMm',
+          'blocks',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isPositiveInt(data.id)
+        && isValidString(data.name, 1, 60)
+        && isValidString(data.headerTitle, 0, 80)
+        && data.theme is string
+        && data.theme in ['green', 'blue', 'orange', 'pink']
+        && data.orientation is string
+        && data.orientation in ['portrait', 'landscape']
+        && data.pagePreset is string
+        && data.pagePreset in [
+          'phone-portrait',
+          'a4-portrait',
+          'b5-portrait',
+          'a4-landscape',
+          'wide-landscape',
+          'b5-landscape',
+          'custom'
+        ]
+        && isIntInRange(data.customWidthMm, 80, 420)
+        && isIntInRange(data.customHeightMm, 80, 420)
+        && data.blocks is list
+        && data.blocks.size() <= 20
+        && isNonNegativeInt(data.createdAt)
+        && isNonNegativeInt(data.updatedAt);
+    }
+
+    function isValidIssue(data) {
+      return hasExactFields(data, [
+          'id',
+          'year',
+          'month',
+          'issueLabel',
+          'publishDate',
+          'heading',
+          'mainText',
+          'noticeText',
+          'requestText',
+          'messageText',
+          'templateId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isPositiveInt(data.id)
+        && isIntInRange(data.year, 2020, 2100)
+        && isIntInRange(data.month, 1, 12)
+        && isValidString(data.issueLabel, 0, 40)
+        && isValidString(data.publishDate, 0, 40)
+        && isValidString(data.heading, 0, 80)
+        && isValidString(data.mainText, 0, 20000)
+        && isValidString(data.noticeText, 0, 5000)
+        && isValidString(data.requestText, 0, 5000)
+        && isValidString(data.messageText, 0, 2000)
+        && (data.templateId == null || isPositiveInt(data.templateId))
+        && isNonNegativeInt(data.createdAt)
+        && isNonNegativeInt(data.updatedAt);
+    }
+
+    function isValidMemo(data) {
+      return hasExactFields(data, [
+          'id',
+          'issueId',
+          'text',
+          'itemDate',
+          'assignedBlock',
+          'createdAt'
+        ])
+        && isPositiveInt(data.id)
+        && isPositiveInt(data.issueId)
+        && isValidString(data.text, 1, 500)
+        && isValidString(data.itemDate, 0, 20)
+        && (
+          data.assignedBlock == null ||
+          (data.assignedBlock is string && data.assignedBlock in ['main', 'notice', 'request', 'message'])
+        )
+        && isNonNegativeInt(data.createdAt);
+    }
+
+    function isValidPhoto(data) {
+      return hasExactFields(data, [
+          'id',
+          'issueId',
+          'storagePath',
+          'mimeType',
+          'caption',
+          'itemDate',
+          'createdAt'
+        ])
+        && isPositiveInt(data.id)
+        && isPositiveInt(data.issueId)
+        && isValidString(data.storagePath, 1, 500)
+        && isValidString(data.mimeType, 1, 100)
+        && isValidString(data.caption, 0, 200)
+        && isValidString(data.itemDate, 0, 20)
+        && isNonNegativeInt(data.createdAt);
+    }
+
+    function isValidEvent(data) {
+      return hasExactFields(data, [
+          'id',
+          'issueId',
+          'date',
+          'title',
+          'createdAt'
+        ])
+        && isPositiveInt(data.id)
+        && isPositiveInt(data.issueId)
+        && isValidString(data.date, 1, 20)
+        && isValidString(data.title, 1, 120)
+        && isNonNegativeInt(data.createdAt);
+    }
+
+    function isValidBirthday(data) {
+      return hasExactFields(data, [
+          'id',
+          'name',
+          'month',
+          'day',
+          'createdAt'
+        ])
+        && isPositiveInt(data.id)
+        && isValidString(data.name, 1, 40)
+        && isIntInRange(data.month, 1, 12)
+        && isIntInRange(data.day, 1, 31)
+        && isNonNegativeInt(data.createdAt);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /users/{uid} {
+      // User subcollections are strictly isolated to the authenticated owner.
+
+      match /settings/{docId} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid)
+          && docId == 'main'
+          && isValidSettings(request.resource.data);
+      }
+
+      match /counters/{docId} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid)
+          && docId == 'main'
+          && isValidCounters(request.resource.data);
+      }
+
+      match /templates/{templateId} {
+        allow read, delete: if isOwner(uid);
+        allow create: if isOwner(uid)
+          && isValidTemplate(request.resource.data);
+        allow update: if isOwner(uid)
+          && isValidTemplate(request.resource.data)
+          && areImmutableFieldsUnchanged(['id', 'createdAt']);
+      }
+
+      match /issues/{issueId} {
+        allow read, delete: if isOwner(uid);
+        allow create: if isOwner(uid)
+          && isValidIssue(request.resource.data);
+        allow update: if isOwner(uid)
+          && isValidIssue(request.resource.data)
+          && areImmutableFieldsUnchanged(['id', 'createdAt']);
+      }
+
+      match /memos/{memoId} {
+        allow read, delete: if isOwner(uid);
+        allow create: if isOwner(uid)
+          && isValidMemo(request.resource.data);
+        allow update: if isOwner(uid)
+          && isValidMemo(request.resource.data)
+          && areImmutableFieldsUnchanged(['id', 'issueId', 'createdAt']);
+      }
+
+      match /photos/{photoId} {
+        allow read, delete: if isOwner(uid);
+        allow create: if isOwner(uid)
+          && isValidPhoto(request.resource.data);
+        allow update: if isOwner(uid)
+          && isValidPhoto(request.resource.data)
+          && areImmutableFieldsUnchanged(['id', 'issueId', 'storagePath', 'mimeType', 'createdAt']);
+      }
+
+      match /events/{eventId} {
+        allow read, delete: if isOwner(uid);
+        allow create: if isOwner(uid)
+          && isValidEvent(request.resource.data);
+        allow update: if isOwner(uid)
+          && isValidEvent(request.resource.data)
+          && areImmutableFieldsUnchanged(['id', 'issueId', 'createdAt']);
+      }
+
+      match /birthdays/{birthdayId} {
+        allow read, delete: if isOwner(uid);
+        allow create: if isOwner(uid)
+          && isValidBirthday(request.resource.data);
+        allow update: if isOwner(uid)
+          && isValidBirthday(request.resource.data)
+          && areImmutableFieldsUnchanged(['id', 'createdAt']);
+      }
+    }
+
+    // Cloud Functions / Admin SDK only; inaccessible from client SDKs.
+    match /private_ai_secrets/{docId} {
+      allow read, write: if false;
+    }
+
+    // Default deny for all other paths.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

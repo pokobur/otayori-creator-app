@@ -1,0 +1,82 @@
+@import url('https://fonts.googleapis.com/css2?family=Zen+Maru+Gothic:wght@500;700;900&display=swap');
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+  --text-4xl: 36px;
+  --text-4xl--line-height: 40px;
+  --text-5xl: 48px;
+  --text-5xl--line-height: 52px;
+  --font-display: "Zen Maru Gothic", "Hiragino Maru Gothic ProN", system-ui, sans-serif;
+}
+
+:root {
+  color-scheme: light;
+  --bg: #FFFBF2;
+  --surface: #FFFFFF;
+  --surface-alt: #F5EFE0;
+  --text: #24211C;
+  --dim: #575146;
+  --border: #E5DCC8;
+  --accent: #5F9E6E;
+  --accent-strong: #5F9E6E;
+  --accent-soft: #EBF5ED;
+  --apricot: #F6B17A;
+  --apricot-soft: #FEF1E5;
+  --warn: #B84718;
+  --danger: #C93B3B;
+  --danger-hover: #A92E2E;
+  --danger-soft: #FDECEC;
+  --danger-border: #F2B8B8;
+  --radius: 12px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-alt);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+html, body {
+  background-color: var(--bg);
+  color: var(--text);
+}
+
+/* Phone tap targets: at least 32px tall. */
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2rem;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+/* Print: show only the newsletter sheet. */
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  .print-sheet, .print-sheet * {
+    visibility: visible;
+  }
+  .print-sheet {
+    position: absolute;
+    inset: 0;
+    width: 100% !important;
+    max-width: none !important;
+    box-shadow: none !important;
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "description": "A web app for after-school and childcare staff to create their monthly newsletter. Staff accumulate short memos, photos and one-line captions during the month, manage fixed data such as schedules and birthdays, build a block-based template, and produce a finished newsletter preview.",
+  "entry": "client/dist/index.html",
+  "managedCronJobs": [],
+  "name": "おたより生成アプリ",
+  "platformVersion": 31,
+  "runtime": "typescript",
+  "slug": "otayorisheng-cheng-apuri"
+}

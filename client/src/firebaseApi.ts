@@ -1,0 +1,1312 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  query,
+  runTransaction,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from "firebase/firestore";
+import { httpsCallable } from "firebase/functions";
+import {
+  deleteObject,
+  getBlob,
+  getDownloadURL,
+  ref,
+  uploadBytes,
+} from "firebase/storage";
+import { auth, db, functions, storage } from "./firebase";
+import {
+  assembleRuleCaptionSuggestion,
+  assembleRuleDraft,
+  compareByItemDate,
+  effectiveBlock,
+  resolveItemDate,
+  todayIsoDate,
+} from "./ruleDraft";
+import {
+  AI_DEFAULT_MODELS,
+  AI_PROVIDERS,
+  DEFAULT_BLOCKS,
+  MEMO_BLOCKS,
+  ORIENTATIONS,
+  PAGE_PRESETS,
+  THEMES,
+  type AiProvider,
+  type AiSettingsResult,
+  type BackupPayload,
+  type Birthday,
+  type Block,
+  type CaptionSuggestion,
+  type DraftResult,
+  type EventItem,
+  type Issue,
+  type Memo,
+  type MemoBlock,
+  type Photo,
+  type SettingsData,
+  type Template,
+  type ThemeKey,
+} from "./types";
+
+type CounterKind =
+  | "issue"
+  | "template"
+  | "memo"
+  | "photo"
+  | "event"
+  | "birthday";
+
+type FsSettingsDoc = {
+  facilityName?: string;
+  contactText?: string;
+  usePhotos?: boolean;
+  aiProvider?: string;
+  aiModel?: string;
+  updatedAt?: number;
+};
+
+type FsTemplateDoc = {
+  id: number;
+  name: string;
+  headerTitle: string;
+  theme: string;
+  orientation: string;
+  pagePreset: string;
+  customWidthMm: number;
+  customHeightMm: number;
+  blocks: Block[];
+  createdAt: number;
+  updatedAt: number;
+};
+
+type FsIssueDoc = {
+  id: number;
+  year: number;
+  month: number;
+  issueLabel: string;
+  publishDate: string;
+  heading: string;
+  mainText: string;
+  noticeText: string;
+  requestText: string;
+  messageText: string;
+  templateId: number | null;
+  createdAt: number;
+  updatedAt: number;
+};
+
+type FsMemoDoc = {
+  id: number;
+  issueId: number;
+  text: string;
+  itemDate: string;
+  assignedBlock: string | null;
+  createdAt: number;
+};
+
+type FsPhotoDoc = {
+  id: number;
+  issueId: number;
+  storagePath: string;
+  mimeType: string;
+  caption: string;
+  itemDate: string;
+  createdAt: number;
+};
+
+type FsEventDoc = {
+  id: number;
+  issueId: number;
+  date: string;
+  title: string;
+  createdAt: number;
+};
+
+type FsBirthdayDoc = {
+  id: number;
+  name: string;
+  month: number;
+  day: number;
+  createdAt: number;
+};
+
+const photoDataUrlCache = new Map<string, string>();
+
+export function clearPhotoDataUrlCache(): void {
+  photoDataUrlCache.clear();
+}
+
+function requireUid(): string {
+  const uid = auth.currentUser?.uid;
+  if (!uid) {
+    throw new Error("ログインが必要です。ログインし直してください。");
+  }
+  return uid;
+}
+
+function userCol(uid: string, name: string) {
+  return collection(db, "users", uid, name);
+}
+
+function userDoc(uid: string, colName: string, id: string | number) {
+  return doc(db, "users", uid, colName, String(id));
+}
+
+async function allocateId(uid: string, kind: CounterKind): Promise<number> {
+  const counterRef = userDoc(uid, "counters", "main");
+  return runTransaction(db, async (tx) => {
+    const snap = await tx.get(counterRef);
+    const data = snap.exists() ? (snap.data() as Record<string, unknown>) : {};
+    const prev = typeof data[kind] === "number" ? (data[kind] as number) : 0;
+    const next = prev + 1;
+    tx.set(counterRef, { [kind]: next }, { merge: true });
+    return next;
+  });
+}
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  const bin = atob(base64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () =>
+      resolve(typeof reader.result === "string" ? reader.result : "");
+    reader.onerror = () => reject(new Error("画像の読み込みに失敗しました"));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return blobToDataUrl(blob).then((dataUrl) => {
+    const idx = dataUrl.indexOf(",");
+    return idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl;
+  });
+}
+
+async function resolvePhotoUrl(storagePath: string): Promise<string> {
+  const cached = photoDataUrlCache.get(storagePath);
+  if (cached) return cached;
+  const objRef = ref(storage, storagePath);
+  try {
+    const blob = await getBlob(objRef);
+    const dataUrl = await blobToDataUrl(blob);
+    if (dataUrl) {
+      photoDataUrlCache.set(storagePath, dataUrl);
+      return dataUrl;
+    }
+  } catch {
+    // Fall back to download URL if direct blob fetch fails.
+  }
+  return getDownloadURL(objRef);
+}
+
+function normalizeTheme(raw: string): ThemeKey {
+  return (THEMES as readonly string[]).includes(raw)
+    ? (raw as ThemeKey)
+    : "green";
+}
+
+function normalizeOrientation(raw: string): Template["orientation"] {
+  return (ORIENTATIONS as readonly string[]).includes(raw)
+    ? (raw as Template["orientation"])
+    : "portrait";
+}
+
+function normalizePreset(raw: string): Template["pagePreset"] {
+  return (PAGE_PRESETS as readonly string[]).includes(raw)
+    ? (raw as Template["pagePreset"])
+    : "a4-portrait";
+}
+
+function toTemplate(d: FsTemplateDoc): Template {
+  return {
+    id: d.id,
+    name: d.name,
+    headerTitle: d.headerTitle ?? "",
+    theme: normalizeTheme(d.theme),
+    orientation: normalizeOrientation(d.orientation),
+    pagePreset: normalizePreset(d.pagePreset),
+    customWidthMm: d.customWidthMm || 210,
+    customHeightMm: d.customHeightMm || 297,
+    blocks: Array.isArray(d.blocks) ? d.blocks : [],
+  };
+}
+
+function toIssue(d: FsIssueDoc): Issue {
+  return {
+    id: d.id,
+    year: d.year,
+    month: d.month,
+    issueLabel: d.issueLabel ?? "",
+    publishDate: d.publishDate ?? "",
+    heading: d.heading ?? "",
+    mainText: d.mainText ?? "",
+    noticeText: d.noticeText ?? "",
+    requestText: d.requestText ?? "",
+    messageText: d.messageText ?? "",
+    templateId: d.templateId ?? null,
+    createdAt: new Date(d.createdAt || Date.now()).toISOString(),
+  };
+}
+
+async function readSettingsDoc(uid: string): Promise<FsSettingsDoc> {
+  const snap = await getDoc(userDoc(uid, "settings", "main"));
+  if (!snap.exists()) {
+    const initial: FsSettingsDoc = {
+      facilityName: "",
+      contactText: "",
+      usePhotos: true,
+      aiProvider: "",
+      aiModel: "",
+      updatedAt: Date.now(),
+    };
+    await setDoc(userDoc(uid, "settings", "main"), initial);
+    return initial;
+  }
+  return snap.data() as FsSettingsDoc;
+}
+
+async function ensureDefaultTemplate(uid: string): Promise<number> {
+  const snap = await getDocs(userCol(uid, "templates"));
+  if (!snap.empty) {
+    const rows = snap.docs
+      .map((d) => d.data() as FsTemplateDoc)
+      .sort((a, b) => b.id - a.id);
+    return rows[0]!.id;
+  }
+  const id = await allocateId(uid, "template");
+  const now = Date.now();
+  const docData: FsTemplateDoc = {
+    id,
+    name: "標準テンプレート",
+    headerTitle: "",
+    theme: "green",
+    orientation: "portrait",
+    pagePreset: "a4-portrait",
+    customWidthMm: 210,
+    customHeightMm: 297,
+    blocks: DEFAULT_BLOCKS,
+    createdAt: now,
+    updatedAt: now,
+  };
+  await setDoc(userDoc(uid, "templates", id), docData);
+  return id;
+}
+
+function callableErrorMessage(err: unknown, fallback: string): Error {
+  if (err && typeof err === "object") {
+    const e = err as { code?: string; message?: string };
+    if (typeof e.message === "string" && e.message.trim()) {
+      const cleaned = e.message.replace(/^FirebaseError:\s*/i, "");
+      if (cleaned && cleaned !== "internal") {
+        return new Error(cleaned);
+      }
+    }
+  }
+  return new Error(fallback);
+}
+
+async function callFn<Req, Res>(
+  name: string,
+  payload: Req,
+  fallbackError: string,
+): Promise<Res> {
+  requireUid();
+  try {
+    const fn = httpsCallable<Req, Res>(functions, name);
+    const res = await fn(payload);
+    return res.data;
+  } catch (err) {
+    throw callableErrorMessage(err, fallbackError);
+  }
+}
+
+export const firebaseApi = {
+  async getSettings(_args?: Record<string, never>): Promise<SettingsData> {
+    const uid = requireUid();
+    const s = await readSettingsDoc(uid);
+    return {
+      facilityName: s.facilityName ?? "",
+      contactText: s.contactText ?? "",
+      usePhotos: s.usePhotos ?? true,
+    };
+  },
+
+  async updateSettings(args: {
+    facilityName: string;
+    contactText?: string;
+    usePhotos: boolean;
+  }): Promise<{ ok: true }> {
+    const uid = requireUid();
+    const existing = await readSettingsDoc(uid);
+    const next: FsSettingsDoc = {
+      facilityName: args.facilityName.trim().slice(0, 60),
+      contactText:
+        args.contactText !== undefined
+          ? args.contactText.trim().slice(0, 300)
+          : (existing.contactText ?? ""),
+      usePhotos: args.usePhotos,
+      aiProvider: existing.aiProvider ?? "",
+      aiModel: existing.aiModel ?? "",
+      updatedAt: Date.now(),
+    };
+    await setDoc(userDoc(uid, "settings", "main"), next, { merge: true });
+    return { ok: true };
+  },
+
+  async listIssues(_args?: Record<string, never>): Promise<{ issues: Issue[] }> {
+    const uid = requireUid();
+    const snap = await getDocs(userCol(uid, "issues"));
+    const rows = snap.docs
+      .map((d) => d.data() as FsIssueDoc)
+      .sort((a, b) => (b.year !== a.year ? b.year - a.year : b.month - a.month));
+    return { issues: rows.map(toIssue) };
+  },
+
+  async createIssue(args: {
+    year: number;
+    month: number;
+  }): Promise<{ issue: Issue }> {
+    const uid = requireUid();
+    const snap = await getDocs(userCol(uid, "issues"));
+    const dup = snap.docs.find((d) => {
+      const x = d.data() as FsIssueDoc;
+      return x.year === args.year && x.month === args.month;
+    });
+    if (dup) throw new Error("その年月の号はすでにあります");
+    const templateId = await ensureDefaultTemplate(uid);
+    const id = await allocateId(uid, "issue");
+    const now = Date.now();
+    const row: FsIssueDoc = {
+      id,
+      year: args.year,
+      month: args.month,
+      issueLabel: "",
+      publishDate: "",
+      heading: "",
+      mainText: "",
+      noticeText: "",
+      requestText: "",
+      messageText: "",
+      templateId,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await setDoc(userDoc(uid, "issues", id), row);
+    return { issue: toIssue(row) };
+  },
+
+  async updateIssue(args: {
+    id: number;
+    issueLabel?: string;
+    publishDate?: string;
+    heading?: string;
+    mainText?: string;
+    noticeText?: string;
+    requestText?: string;
+    messageText?: string;
+    templateId?: number | null;
+  }): Promise<{ ok: true }> {
+    const uid = requireUid();
+    const patch: Partial<FsIssueDoc> = { updatedAt: Date.now() };
+    if (args.issueLabel !== undefined) patch.issueLabel = args.issueLabel.trim();
+    if (args.publishDate !== undefined) patch.publishDate = args.publishDate.trim();
+    if (args.heading !== undefined) patch.heading = args.heading;
+    if (args.mainText !== undefined) patch.mainText = args.mainText;
+    if (args.noticeText !== undefined) patch.noticeText = args.noticeText;
+    if (args.requestText !== undefined) patch.requestText = args.requestText;
+    if (args.messageText !== undefined) patch.messageText = args.messageText;
+    if (args.templateId !== undefined) patch.templateId = args.templateId;
+    await updateDoc(userDoc(uid, "issues", args.id), patch);
+    return { ok: true };
+  },
+
+  async deleteIssue(args: { id: number }): Promise<{ ok: true }> {
+    const uid = requireUid();
+    const [photosSnap, memosSnap, eventsSnap] = await Promise.all([
+      getDocs(query(userCol(uid, "photos"), where("issueId", "==", args.id))),
+      getDocs(query(userCol(uid, "memos"), where("issueId", "==", args.id))),
+      getDocs(query(userCol(uid, "events"), where("issueId", "==", args.id))),
+    ]);
+
+    for (const d of photosSnap.docs) {
+      const p = d.data() as FsPhotoDoc;
+      if (p.storagePath) {
+        photoDataUrlCache.delete(p.storagePath);
+        await deleteObject(ref(storage, p.storagePath)).catch(() => undefined);
+      }
+    }
+
+    const batch = writeBatch(db);
+    photosSnap.docs.forEach((d) => batch.delete(d.ref));
+    memosSnap.docs.forEach((d) => batch.delete(d.ref));
+    eventsSnap.docs.forEach((d) => batch.delete(d.ref));
+    batch.delete(userDoc(uid, "issues", args.id));
+    await batch.commit();
+    return { ok: true };
+  },
+
+  async listMemos(args: { issueId: number }): Promise<{ memos: Memo[] }> {
+    const uid = requireUid();
+    const snap = await getDocs(
+      query(userCol(uid, "memos"), where("issueId", "==", args.issueId)),
+    );
+    const rows = snap.docs
+      .map((d) => d.data() as FsMemoDoc)
+      .map((r) => ({ ...r, createdAtMs: r.createdAt || Date.now() }))
+      .sort(compareByItemDate);
+    return {
+      memos: rows.map((r) => {
+        const eff = effectiveBlock(r);
+        return {
+          id: r.id,
+          text: r.text,
+          itemDate: resolveItemDate(r),
+          createdAt: new Date(r.createdAtMs).toISOString(),
+          assignedBlock: (MEMO_BLOCKS.includes(r.assignedBlock as MemoBlock)
+            ? r.assignedBlock
+            : null) as MemoBlock | null,
+          autoBlock: eff.autoBlock,
+          effectiveBlock: eff.block,
+          classifyReason: eff.reason,
+          isManual: eff.isManual,
+        };
+      }),
+    };
+  },
+
+  async setMemoBlock(args: {
+    id: number;
+    block: MemoBlock | null;
+  }): Promise<{ ok: true }> {
+    const uid = requireUid();
+    await updateDoc(userDoc(uid, "memos", args.id), {
+      assignedBlock: args.block,
+    });
+    return { ok: true };
+  },
+
+  async addMemo(args: {
+    issueId: number;
+    text: string;
+    itemDate?: string;
+  }): Promise<{ id: number }> {
+    const uid = requireUid();
+    const text = args.text.trim();
+    if (!text) throw new Error("メモを入力してください");
+    const id = await allocateId(uid, "memo");
+    const docData: FsMemoDoc = {
+      id,
+      issueId: args.issueId,
+      text: text.slice(0, 500),
+      itemDate: args.itemDate ?? todayIsoDate(),
+      assignedBlock: null,
+      createdAt: Date.now(),
+    };
+    await setDoc(userDoc(uid, "memos", id), docData);
+    return { id };
+  },
+
+  async updateMemo(args: {
+    id: number;
+    text: string;
+    itemDate?: string;
+  }): Promise<{ ok: true }> {
+    const uid = requireUid();
+    const text = args.text.trim();
+    if (!text) throw new Error("メモを入力してください");
+    const patch: Partial<FsMemoDoc> = { text: text.slice(0, 500) };
+    if (args.itemDate !== undefined) patch.itemDate = args.itemDate;
+    await updateDoc(userDoc(uid, "memos", args.id), patch);
+    return { ok: true };
+  },
+
+  async deleteMemo(args: { id: number }): Promise<{ ok: true }> {
+    const uid = requireUid();
+    await deleteDoc(userDoc(uid, "memos", args.id));
+    return { ok: true };
+  },
+
+  async listPhotos(args: { issueId: number }): Promise<{ photos: Photo[] }> {
+    const uid = requireUid();
+    const snap = await getDocs(
+      query(userCol(uid, "photos"), where("issueId", "==", args.issueId)),
+    );
+    const rows = snap.docs
+      .map((d) => d.data() as FsPhotoDoc)
+      .map((r) => ({ ...r, createdAtMs: r.createdAt || Date.now() }))
+      .sort(compareByItemDate);
+    const photos = await Promise.all(
+      rows.map(async (r) => ({
+        id: r.id,
+        url: await resolvePhotoUrl(r.storagePath),
+        caption: r.caption ?? "",
+        itemDate: resolveItemDate(r),
+        createdAt: new Date(r.createdAtMs).toISOString(),
+      })),
+    );
+    return { photos };
+  },
+
+  async addPhoto(args: {
+    issueId: number;
+    dataBase64: string;
+    mimeType: string;
+    caption?: string;
+    itemDate?: string;
+  }): Promise<{ id: number }> {
+    const uid = requireUid();
+    if (!args.mimeType.startsWith("image/")) {
+      throw new Error("画像ファイルを選んでください");
+    }
+    const bytes = base64ToUint8Array(args.dataBase64);
+    const storagePath = `users/${uid}/photos/${args.issueId}/${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    await uploadBytes(ref(storage, storagePath), bytes, {
+      contentType: args.mimeType,
+    });
+    const id = await allocateId(uid, "photo");
+    const docData: FsPhotoDoc = {
+      id,
+      issueId: args.issueId,
+      storagePath,
+      mimeType: args.mimeType,
+      caption: (args.caption ?? "").trim().slice(0, 200),
+      itemDate: args.itemDate ?? todayIsoDate(),
+      createdAt: Date.now(),
+    };
+    await setDoc(userDoc(uid, "photos", id), docData);
+    return { id };
+  },
+
+  async updatePhotoCaption(args: {
+    id: number;
+    caption: string;
+  }): Promise<{ ok: true }> {
+    const uid = requireUid();
+    await updateDoc(userDoc(uid, "photos", args.id), {
+      caption: args.caption.trim().slice(0, 200),
+    });
+    return { ok: true };
+  },
+
+  async updatePhotoDate(args: {
+    id: number;
+    itemDate: string;
+  }): Promise<{ ok: true }> {
+    const uid = requireUid();
+    await updateDoc(userDoc(uid, "photos", args.id), {
+      itemDate: args.itemDate,
+    });
+    return { ok: true };
+  },
+
+  async suggestPhotoCaption(args: {
+    photoId: number;
+    mode?: "rule" | "ai";
+  }): Promise<CaptionSuggestion> {
+    const uid = requireUid();
+    const mode = args.mode ?? "rule";
+    if (mode === "ai") {
+      return callFn<{ photoId: number }, CaptionSuggestion>(
+        "suggestPhotoCaptionAi",
+        { photoId: args.photoId },
+        "AIによるキャプション提案に失敗しました。",
+      );
+    }
+
+    const photoSnap = await getDoc(userDoc(uid, "photos", args.photoId));
+    if (!photoSnap.exists()) throw new Error("写真が見つかりません");
+    const photo = photoSnap.data() as FsPhotoDoc;
+    const memosSnap = await getDocs(
+      query(userCol(uid, "memos"), where("issueId", "==", photo.issueId)),
+    );
+    const memoRows = memosSnap.docs.map((d) => {
+      const m = d.data() as FsMemoDoc;
+      return { ...m, createdAtMs: m.createdAt || Date.now() };
+    });
+    return assembleRuleCaptionSuggestion({
+      photo: {
+        id: photo.id,
+        itemDate: photo.itemDate,
+        createdAtMs: photo.createdAt || Date.now(),
+      },
+      memoRows,
+    });
+  },
+
+  async deletePhoto(args: { id: number }): Promise<{ ok: true }> {
+    const uid = requireUid();
+    const snap = await getDoc(userDoc(uid, "photos", args.id));
+    if (snap.exists()) {
+      const p = snap.data() as FsPhotoDoc;
+      if (p.storagePath) {
+        photoDataUrlCache.delete(p.storagePath);
+        await deleteObject(ref(storage, p.storagePath)).catch(() => undefined);
+      }
+      await deleteDoc(snap.ref);
+    }
+    return { ok: true };
+  },
+
+  async listEvents(args: { issueId: number }): Promise<{ events: EventItem[] }> {
+    const uid = requireUid();
+    const snap = await getDocs(
+      query(userCol(uid, "events"), where("issueId", "==", args.issueId)),
+    );
+    const rows = snap.docs
+      .map((d) => d.data() as FsEventDoc)
+      .sort((a, b) =>
+        a.date !== b.date ? (a.date < b.date ? -1 : 1) : a.id - b.id,
+      );
+    return {
+      events: rows.map((r) => ({ id: r.id, date: r.date, title: r.title })),
+    };
+  },
+
+  async addEvent(args: {
+    issueId: number;
+    date: string;
+    title: string;
+  }): Promise<{ id: number }> {
+    const uid = requireUid();
+    const id = await allocateId(uid, "event");
+    const docData: FsEventDoc = {
+      id,
+      issueId: args.issueId,
+      date: args.date.trim().slice(0, 20),
+      title: args.title.trim().slice(0, 120),
+      createdAt: Date.now(),
+    };
+    await setDoc(userDoc(uid, "events", id), docData);
+    return { id };
+  },
+
+  async updateEvent(args: {
+    id: number;
+    date: string;
+    title: string;
+  }): Promise<{ ok: true }> {
+    const uid = requireUid();
+    await updateDoc(userDoc(uid, "events", args.id), {
+      date: args.date.trim().slice(0, 20),
+      title: args.title.trim().slice(0, 120),
+    });
+    return { ok: true };
+  },
+
+  async deleteEvent(args: { id: number }): Promise<{ ok: true }> {
+    const uid = requireUid();
+    await deleteDoc(userDoc(uid, "events", args.id));
+    return { ok: true };
+  },
+
+  async listBirthdays(
+    _args?: Record<string, never>,
+  ): Promise<{ birthdays: Birthday[] }> {
+    const uid = requireUid();
+    const snap = await getDocs(userCol(uid, "birthdays"));
+    const rows = snap.docs
+      .map((d) => d.data() as FsBirthdayDoc)
+      .sort((a, b) =>
+        a.month !== b.month ? a.month - b.month : a.day - b.day,
+      );
+    return {
+      birthdays: rows.map((r) => ({
+        id: r.id,
+        name: r.name,
+        month: r.month,
+        day: r.day,
+      })),
+    };
+  },
+
+  async addBirthday(args: {
+    name: string;
+    month: number;
+    day: number;
+  }): Promise<{ id: number }> {
+    const uid = requireUid();
+    const id = await allocateId(uid, "birthday");
+    const docData: FsBirthdayDoc = {
+      id,
+      name: args.name.trim().slice(0, 40),
+      month: args.month,
+      day: args.day,
+      createdAt: Date.now(),
+    };
+    await setDoc(userDoc(uid, "birthdays", id), docData);
+    return { id };
+  },
+
+  async updateBirthday(args: {
+    id: number;
+    name: string;
+    month: number;
+    day: number;
+  }): Promise<{ ok: true }> {
+    const uid = requireUid();
+    await updateDoc(userDoc(uid, "birthdays", args.id), {
+      name: args.name.trim().slice(0, 40),
+      month: args.month,
+      day: args.day,
+    });
+    return { ok: true };
+  },
+
+  async deleteBirthday(args: { id: number }): Promise<{ ok: true }> {
+    const uid = requireUid();
+    await deleteDoc(userDoc(uid, "birthdays", args.id));
+    return { ok: true };
+  },
+
+  async listTemplates(
+    _args?: Record<string, never>,
+  ): Promise<{ templates: Template[] }> {
+    const uid = requireUid();
+    const snap = await getDocs(userCol(uid, "templates"));
+    const rows = snap.docs
+      .map((d) => d.data() as FsTemplateDoc)
+      .sort((a, b) => a.id - b.id);
+    return { templates: rows.map(toTemplate) };
+  },
+
+  async createTemplate(args: {
+    name: string;
+    headerTitle?: string;
+    theme: ThemeKey;
+    orientation?: Template["orientation"];
+    pagePreset?: Template["pagePreset"];
+    customWidthMm?: number;
+    customHeightMm?: number;
+    blocks: Block[];
+  }): Promise<{ id: number }> {
+    const uid = requireUid();
+    const id = await allocateId(uid, "template");
+    const now = Date.now();
+    const docData: FsTemplateDoc = {
+      id,
+      name: args.name.trim().slice(0, 60),
+      headerTitle: (args.headerTitle ?? "").slice(0, 80),
+      theme: args.theme,
+      orientation: args.orientation ?? "portrait",
+      pagePreset: args.pagePreset ?? "a4-portrait",
+      customWidthMm: args.customWidthMm ?? 210,
+      customHeightMm: args.customHeightMm ?? 297,
+      blocks: args.blocks.slice(0, 20),
+      createdAt: now,
+      updatedAt: now,
+    };
+    await setDoc(userDoc(uid, "templates", id), docData);
+    return { id };
+  },
+
+  async updateTemplate(args: {
+    id: number;
+    name?: string;
+    headerTitle?: string;
+    theme?: ThemeKey;
+    orientation?: Template["orientation"];
+    pagePreset?: Template["pagePreset"];
+    customWidthMm?: number;
+    customHeightMm?: number;
+    blocks?: Block[];
+  }): Promise<{ ok: true }> {
+    const uid = requireUid();
+    const patch: Partial<FsTemplateDoc> = { updatedAt: Date.now() };
+    if (args.name !== undefined) patch.name = args.name.trim().slice(0, 60);
+    if (args.headerTitle !== undefined) patch.headerTitle = args.headerTitle.slice(0, 80);
+    if (args.theme !== undefined) patch.theme = args.theme;
+    if (args.orientation !== undefined) patch.orientation = args.orientation;
+    if (args.pagePreset !== undefined) patch.pagePreset = args.pagePreset;
+    if (args.customWidthMm !== undefined) patch.customWidthMm = args.customWidthMm;
+    if (args.customHeightMm !== undefined) patch.customHeightMm = args.customHeightMm;
+    if (args.blocks !== undefined) patch.blocks = args.blocks.slice(0, 20);
+    await updateDoc(userDoc(uid, "templates", args.id), patch);
+    return { ok: true };
+  },
+
+  async deleteTemplate(args: { id: number }): Promise<{ ok: true }> {
+    const uid = requireUid();
+    const affectedIssues = await getDocs(
+      query(userCol(uid, "issues"), where("templateId", "==", args.id)),
+    );
+    const batch = writeBatch(db);
+    affectedIssues.docs.forEach((d) =>
+      batch.update(d.ref, { templateId: null, updatedAt: Date.now() }),
+    );
+    batch.delete(userDoc(uid, "templates", args.id));
+    await batch.commit();
+    return { ok: true };
+  },
+
+  async buildDraft(args: { issueId: number }): Promise<DraftResult> {
+    const uid = requireUid();
+    const [issueSnap, settingsData, templatesSnap, memosSnap, photosSnap] =
+      await Promise.all([
+        getDoc(userDoc(uid, "issues", args.issueId)),
+        readSettingsDoc(uid),
+        getDocs(userCol(uid, "templates")),
+        getDocs(query(userCol(uid, "memos"), where("issueId", "==", args.issueId))),
+        getDocs(query(userCol(uid, "photos"), where("issueId", "==", args.issueId))),
+      ]);
+    if (!issueSnap.exists()) throw new Error("号が見つかりません");
+    const issue = toIssue(issueSnap.data() as FsIssueDoc);
+    const usePhotos = settingsData.usePhotos ?? true;
+    const allTemplates = templatesSnap.docs
+      .map((d) => toTemplate(d.data() as FsTemplateDoc))
+      .sort((a, b) => a.id - b.id);
+    const tpl =
+      allTemplates.find((t) => t.id === issue.templateId) ?? allTemplates[0];
+    const templateBlocks =
+      tpl && tpl.blocks.length > 0
+        ? tpl.blocks.map((b) => b.type)
+        : DEFAULT_BLOCKS.map((b) => b.type);
+
+    const memoRows = memosSnap.docs.map((d) => {
+      const m = d.data() as FsMemoDoc;
+      return { ...m, createdAtMs: m.createdAt || Date.now() };
+    });
+    const photoRows = usePhotos
+      ? photosSnap.docs.map((d) => {
+          const p = d.data() as FsPhotoDoc;
+          return { ...p, createdAtMs: p.createdAt || Date.now() };
+        })
+      : [];
+
+    return assembleRuleDraft({
+      issue,
+      facilityName: settingsData.facilityName ?? "",
+      memoRows,
+      photoRows,
+      templateBlocks,
+    });
+  },
+
+  async getAiSettings(
+    _args?: Record<string, never>,
+  ): Promise<AiSettingsResult> {
+    return callFn<Record<string, never>, AiSettingsResult>(
+      "getAiSettings",
+      {},
+      "AI設定を取得できませんでした。",
+    );
+  },
+
+  async updateAiSettings(args: {
+    provider: AiProvider;
+    model: string;
+    apiKey?: string;
+  }): Promise<{ ok: true; hasKey: boolean; keyMasked: string }> {
+    return callFn<
+      typeof args,
+      { ok: true; hasKey: boolean; keyMasked: string }
+    >("updateAiSettings", args, "AI設定を保存できませんでした。");
+  },
+
+  async deleteAiKey(
+    _args?: Record<string, never>,
+  ): Promise<{ ok: true }> {
+    return callFn<Record<string, never>, { ok: true }>(
+      "deleteAiKey",
+      {},
+      "APIキーを削除できませんでした。",
+    );
+  },
+
+  async testAiConnection(
+    _args?: Record<string, never>,
+  ): Promise<{ ok: boolean; message: string }> {
+    return callFn<Record<string, never>, { ok: boolean; message: string }>(
+      "testAiConnection",
+      {},
+      "AI接続テストに失敗しました。",
+    );
+  },
+
+  async buildAiDraft(args: { issueId: number }): Promise<DraftResult> {
+    return callFn<{ issueId: number }, DraftResult>(
+      "buildAiDraft",
+      { issueId: args.issueId },
+      "AIによる下書き生成に失敗しました。",
+    );
+  },
+
+  async exportBackup(
+    _args?: Record<string, never>,
+  ): Promise<BackupPayload> {
+    const uid = requireUid();
+    const [
+      settingsRow,
+      templatesSnap,
+      birthdaysSnap,
+      issuesSnap,
+      memosSnap,
+      eventsSnap,
+      photosSnap,
+    ] = await Promise.all([
+      readSettingsDoc(uid),
+      getDocs(userCol(uid, "templates")),
+      getDocs(userCol(uid, "birthdays")),
+      getDocs(userCol(uid, "issues")),
+      getDocs(userCol(uid, "memos")),
+      getDocs(userCol(uid, "events")),
+      getDocs(userCol(uid, "photos")),
+    ]);
+
+    const templates = templatesSnap.docs
+      .map((d) => toTemplate(d.data() as FsTemplateDoc))
+      .sort((a, b) => a.id - b.id);
+    const birthdays = birthdaysSnap.docs
+      .map((d) => {
+        const b = d.data() as FsBirthdayDoc;
+        return { id: b.id, name: b.name, month: b.month, day: b.day };
+      })
+      .sort((a, b) => a.id - b.id);
+    const issues = issuesSnap.docs
+      .map((d) => toIssue(d.data() as FsIssueDoc))
+      .sort((a, b) => a.id - b.id);
+    const memos = memosSnap.docs
+      .map((d) => {
+        const m = d.data() as FsMemoDoc;
+        return {
+          id: m.id,
+          issueId: m.issueId,
+          text: m.text,
+          itemDate: resolveItemDate({
+            itemDate: m.itemDate,
+            createdAtMs: m.createdAt || Date.now(),
+          }),
+          assignedBlock: (MEMO_BLOCKS.includes(m.assignedBlock as MemoBlock)
+            ? m.assignedBlock
+            : null) as MemoBlock | null,
+        };
+      })
+      .sort((a, b) => a.id - b.id);
+    const events = eventsSnap.docs
+      .map((d) => {
+        const e = d.data() as FsEventDoc;
+        return { id: e.id, issueId: e.issueId, date: e.date, title: e.title };
+      })
+      .sort((a, b) => a.id - b.id);
+
+    const photoDocs = photosSnap.docs
+      .map((d) => d.data() as FsPhotoDoc)
+      .sort((a, b) => a.id - b.id);
+    const photos = await Promise.all(
+      photoDocs.map(async (p) => {
+        let dataBase64 = "";
+        try {
+          const blob = await getBlob(ref(storage, p.storagePath));
+          dataBase64 = await blobToBase64(blob);
+        } catch {
+          dataBase64 = "";
+        }
+        return {
+          id: p.id,
+          issueId: p.issueId,
+          caption: p.caption ?? "",
+          itemDate: resolveItemDate({
+            itemDate: p.itemDate,
+            createdAtMs: p.createdAt || Date.now(),
+          }),
+          mimeType: p.mimeType || "image/png",
+          dataBase64,
+        };
+      }),
+    );
+
+    return {
+      version: 1,
+      app: "otayori-creater",
+      exportedAt: new Date().toISOString(),
+      data: {
+        settings: {
+          facilityName: settingsRow.facilityName ?? "",
+          contactText: settingsRow.contactText ?? "",
+          usePhotos: settingsRow.usePhotos ?? true,
+          aiProvider: settingsRow.aiProvider ?? "",
+          aiModel: settingsRow.aiModel ?? "",
+        },
+        templates,
+        birthdays,
+        issues,
+        memos,
+        events,
+        photos,
+      },
+    };
+  },
+
+  async importBackup(args: {
+    backup: {
+      version: 1;
+      app?: string;
+      exportedAt?: string;
+      data: {
+        settings: {
+          facilityName: string;
+          contactText: string;
+          usePhotos: boolean;
+          aiProvider?: string;
+          aiModel?: string;
+        };
+        templates: {
+          id: number;
+          name: string;
+          headerTitle?: string;
+          theme?: string;
+          orientation?: string;
+          pagePreset?: string;
+          customWidthMm?: number;
+          customHeightMm?: number;
+          blocks: Block[];
+        }[];
+        birthdays: { id: number; name: string; month: number; day: number }[];
+        issues: {
+          id: number;
+          year: number;
+          month: number;
+          issueLabel?: string;
+          publishDate?: string;
+          heading?: string;
+          mainText?: string;
+          noticeText?: string;
+          requestText?: string;
+          messageText?: string;
+          templateId?: number | null;
+        }[];
+        memos: {
+          id: number;
+          issueId: number;
+          text: string;
+          itemDate?: string;
+          assignedBlock?: MemoBlock | null;
+        }[];
+        events: {
+          id: number;
+          issueId: number;
+          date: string;
+          title: string;
+        }[];
+        photos: {
+          id: number;
+          issueId: number;
+          caption?: string;
+          itemDate?: string;
+          mimeType?: string;
+          dataBase64?: string;
+        }[];
+      };
+    };
+  }): Promise<{
+    ok: true;
+    counts: {
+      issues: number;
+      templates: number;
+      memos: number;
+      photos: number;
+      events: number;
+      birthdays: number;
+    };
+  }> {
+    const uid = requireUid();
+    const d = args.backup.data;
+
+    // 1. Delete existing Storage objects and Firestore documents for this user.
+    const [oldPhotos, oldMemos, oldEvents, oldIssues, oldBirthdays, oldTemplates] =
+      await Promise.all([
+        getDocs(userCol(uid, "photos")),
+        getDocs(userCol(uid, "memos")),
+        getDocs(userCol(uid, "events")),
+        getDocs(userCol(uid, "issues")),
+        getDocs(userCol(uid, "birthdays")),
+        getDocs(userCol(uid, "templates")),
+      ]);
+
+    for (const snap of oldPhotos.docs) {
+      const p = snap.data() as FsPhotoDoc;
+      if (p.storagePath) {
+        photoDataUrlCache.delete(p.storagePath);
+        await deleteObject(ref(storage, p.storagePath)).catch(() => undefined);
+      }
+    }
+
+    const delRefs = [
+      ...oldPhotos.docs,
+      ...oldMemos.docs,
+      ...oldEvents.docs,
+      ...oldIssues.docs,
+      ...oldBirthdays.docs,
+      ...oldTemplates.docs,
+    ].map((x) => x.ref);
+
+    for (let i = 0; i < delRefs.length; i += 400) {
+      const batch = writeBatch(db);
+      delRefs.slice(i, i + 400).forEach((r) => batch.delete(r));
+      await batch.commit();
+    }
+
+    const now = Date.now();
+    // 2. Restore settings (encrypted API key lives in private_ai_secrets/{uid} and stays preserved).
+    await setDoc(userDoc(uid, "settings", "main"), {
+      facilityName: d.settings.facilityName.slice(0, 60),
+      contactText: d.settings.contactText.slice(0, 300),
+      usePhotos: d.settings.usePhotos,
+      aiProvider: (AI_PROVIDERS as readonly string[]).includes(
+        d.settings.aiProvider ?? "",
+      )
+        ? (d.settings.aiProvider ?? "")
+        : "",
+      aiModel: (d.settings.aiModel ?? "").slice(0, 100),
+      updatedAt: now,
+    });
+
+    // 3. Stage Firestore writes for restored collections.
+    const writes: { ref: ReturnType<typeof userDoc>; data: Record<string, unknown> }[] = [];
+
+    for (const t of d.templates) {
+      writes.push({
+        ref: userDoc(uid, "templates", t.id),
+        data: {
+          id: t.id,
+          name: t.name.slice(0, 60),
+          headerTitle: (t.headerTitle ?? "").slice(0, 80),
+          theme: normalizeTheme(t.theme ?? "green"),
+          orientation: normalizeOrientation(t.orientation ?? "portrait"),
+          pagePreset: normalizePreset(t.pagePreset ?? "a4-portrait"),
+          customWidthMm: t.customWidthMm ?? 210,
+          customHeightMm: t.customHeightMm ?? 297,
+          blocks: (t.blocks ?? []).slice(0, 20),
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+    }
+
+    for (const b of d.birthdays) {
+      writes.push({
+        ref: userDoc(uid, "birthdays", b.id),
+        data: {
+          id: b.id,
+          name: b.name.slice(0, 40),
+          month: b.month,
+          day: b.day,
+          createdAt: now,
+        },
+      });
+    }
+
+    for (const iss of d.issues) {
+      writes.push({
+        ref: userDoc(uid, "issues", iss.id),
+        data: {
+          id: iss.id,
+          year: iss.year,
+          month: iss.month,
+          issueLabel: (iss.issueLabel ?? "").slice(0, 40),
+          publishDate: (iss.publishDate ?? "").slice(0, 40),
+          heading: (iss.heading ?? "").slice(0, 80),
+          mainText: (iss.mainText ?? "").slice(0, 20000),
+          noticeText: (iss.noticeText ?? "").slice(0, 5000),
+          requestText: (iss.requestText ?? "").slice(0, 5000),
+          messageText: (iss.messageText ?? "").slice(0, 2000),
+          templateId: iss.templateId ?? null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+    }
+
+    for (const m of d.memos) {
+      writes.push({
+        ref: userDoc(uid, "memos", m.id),
+        data: {
+          id: m.id,
+          issueId: m.issueId,
+          text: m.text.slice(0, 500),
+          itemDate: (m.itemDate ?? "").slice(0, 20),
+          assignedBlock: m.assignedBlock ?? null,
+          createdAt: now,
+        },
+      });
+    }
+
+    for (const e of d.events) {
+      writes.push({
+        ref: userDoc(uid, "events", e.id),
+        data: {
+          id: e.id,
+          issueId: e.issueId,
+          date: e.date.slice(0, 20),
+          title: e.title.slice(0, 120),
+          createdAt: now,
+        },
+      });
+    }
+
+    let restoredPhotos = 0;
+    for (const p of d.photos) {
+      if (!p.dataBase64) continue;
+      const mime = p.mimeType || "image/png";
+      const bytes = base64ToUint8Array(p.dataBase64);
+      const storagePath = `users/${uid}/photos/${p.issueId}/${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      await uploadBytes(ref(storage, storagePath), bytes, { contentType: mime });
+      writes.push({
+        ref: userDoc(uid, "photos", p.id),
+        data: {
+          id: p.id,
+          issueId: p.issueId,
+          storagePath,
+          mimeType: mime.slice(0, 100),
+          caption: (p.caption ?? "").slice(0, 200),
+          itemDate: (p.itemDate ?? "").slice(0, 20),
+          createdAt: now,
+        },
+      });
+      restoredPhotos += 1;
+    }
+
+    for (let i = 0; i < writes.length; i += 400) {
+      const batch = writeBatch(db);
+      writes.slice(i, i + 400).forEach((w) => batch.set(w.ref, w.data));
+      await batch.commit();
+    }
+
+    const maxId = (arr: { id: number }[]) =>
+      arr.reduce((mx, item) => Math.max(mx, item.id), 0);
+    await setDoc(userDoc(uid, "counters", "main"), {
+      issue: maxId(d.issues),
+      template: maxId(d.templates),
+      memo: maxId(d.memos),
+      photo: maxId(d.photos),
+      event: maxId(d.events),
+      birthday: maxId(d.birthdays),
+    });
+
+    return {
+      ok: true,
+      counts: {
+        issues: d.issues.length,
+        templates: d.templates.length,
+        memos: d.memos.length,
+        photos: restoredPhotos,
+        events: d.events.length,
+        birthdays: d.birthdays.length,
+      },
+    };
+  },
+};
+
+export { AI_DEFAULT_MODELS };

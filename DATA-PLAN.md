@@ -1,0 +1,7 @@
+# Data Plan
+
+Core content is populated by user input and the artifact's own actions.
+
+External source added 2026-12-06 (AI draft generation, user-requested): when the user saves their own API key in the AI settings section, the `buildAiDraft` and `testAiConnection` server actions call the selected provider's official API from the server side — Google Gemini `generateContent` (generativelanguage.googleapis.com) or OpenAI Chat Completions (api.openai.com). Only the target issue's memo texts and photo captions are sent (never birthdays/fixed data, never photo images). The API key is supplied by the user in the settings UI, stored only in the server-side settings row, and only its last 4 characters are ever returned to the client. Without a key, drafting stays fully rule-based and no external calls are made.
+
+Export safety (the app will eventually be exported as source and run in the user's own environment): the key exists only in the runtime data area — the `settings` row of `app.db`. The artifact root `.gitignore` is the export exclusion list and names `app.db` / `app.db-shm` / `app.db-wal` / `*.db*`, `.env` and `.env.*` (only a blank `.env.example` may ship; this app does not use `.env` at all), `blobs/`, and build outputs (`/.space-build/`, `node_modules/`, dist folders). No key value appears in source code, comments, migrations, or sample data; provider errors surfaced to the UI contain only an HTTP status, never the key or the raw provider response body.
