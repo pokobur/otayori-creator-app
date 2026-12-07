@@ -21,7 +21,7 @@ export const AI_PROVIDERS = ["gemini", "openai"] as const;
 export type AiProvider = (typeof AI_PROVIDERS)[number];
 
 export const AI_DEFAULT_MODELS: Record<AiProvider, string> = {
-  gemini: "gemini-2.0-flash",
+  gemini: "gemini-3.8-flash",
   openai: "gpt-4o-mini",
 };
 

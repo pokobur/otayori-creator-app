@@ -1568,7 +1568,7 @@ function AiSettingsSection() {
       }),
   });
 
-  const defaults = ai.data?.defaultModels ?? { gemini: "gemini-2.0-flash", openai: "gpt-4o-mini" };
+  const defaults = ai.data?.defaultModels ?? { gemini: "gemini-3.8-flash", openai: "gpt-4o-mini" };
 
   return (
     <section className="flex flex-col gap-3">

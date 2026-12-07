@@ -17,7 +17,7 @@ const AI_PROVIDERS = ["gemini", "openai"] as const;
 type AiProvider = (typeof AI_PROVIDERS)[number];
 
 const AI_DEFAULT_MODELS: Record<AiProvider, string> = {
-  gemini: "gemini-2.0-flash",
+  gemini: "gemini-3.8-flash",
   openai: "gpt-4o-mini",
 };
 
@@ -248,31 +248,12 @@ async function loadAiConfig(uid: string): Promise<AiConfig> {
   return { provider, model, apiKey, hasKey, keyMasked };
 }
 
+const TEST_AI_TIMEOUT_MS = 25_000;
 const AI_TIMEOUT_MS = 60_000;
 
-async function fetchWithTimeout(
-  url: string,
-  init: RequestInit,
-): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), AI_TIMEOUT_MS);
-  try {
-    return await fetch(url, { ...init, signal: controller.signal });
-  } catch (e) {
-    if (e instanceof Error && e.name === "AbortError") {
-      throw new HttpsError(
-        "deadline-exceeded",
-        "AIへのリクエストがタイムアウトしました（60秒）。時間をおいてもう一度お試しください。",
-      );
-    }
-    throw new HttpsError(
-      "unavailable",
-      "AIサービスへ接続できませんでした。ネットワークの状態を確認してください。",
-    );
-  } finally {
-    clearTimeout(timer);
-  }
-}
+type AiCallResult =
+  | { ok: true; text: string }
+  | { ok: false; status: number | null; apiMessage: string; message: string };
 
 function extractProviderError(
   rawBody: string,
@@ -294,63 +275,141 @@ function extractProviderError(
   return { safeBody, apiMessage };
 }
 
-async function callAiProvider(
+function extractGeminiText(data: unknown): string {
+  const parts = (
+    data as {
+      candidates?: {
+        content?: { parts?: { text?: string; thought?: boolean }[] };
+      }[];
+    }
+  )?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts) || parts.length === 0) return "";
+  const normal = parts
+    .filter((p) => !p.thought && typeof p.text === "string")
+    .map((p) => p.text ?? "")
+    .join("");
+  if (normal.trim()) return normal;
+  return parts.map((p) => p.text ?? "").join("");
+}
+
+async function fetchSafe(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  providerLabel: string,
+  model: string,
+): Promise<{ ok: true; res: Response } | { ok: false; err: AiCallResult }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    return { ok: true, res };
+  } catch (e) {
+    if (e instanceof Error && e.name === "AbortError") {
+      const sec = Math.round(timeoutMs / 1000);
+      logger.warn("AI request timed out", {
+        provider: providerLabel,
+        model,
+        timeoutMs,
+      });
+      return {
+        ok: false,
+        err: {
+          ok: false,
+          status: null,
+          apiMessage: "",
+          message: `${providerLabel}へのリクエストがタイムアウトしました（${sec}秒 / モデル: ${model}）。混雑している可能性があります。少し時間を置いてもう一度お試しください。`,
+        },
+      };
+    }
+    const detail = e instanceof Error ? e.message : String(e);
+    logger.warn("AI network error", {
+      provider: providerLabel,
+      model,
+      detail: detail.slice(0, 300),
+    });
+    return {
+      ok: false,
+      err: {
+        ok: false,
+        status: null,
+        apiMessage: "",
+        message: `${providerLabel}サービスへ接続できませんでした。ネットワークの状態を確認してください。`,
+      },
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function invokeAiProvider(
   cfg: AiConfig,
   prompt: string,
   jsonMode: boolean,
-): Promise<string> {
+  timeoutMs = AI_TIMEOUT_MS,
+): Promise<AiCallResult> {
   if (cfg.provider === "gemini") {
     const normalizedModel = cfg.model.trim().replace(/^models\//i, "");
     const endpointUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(normalizedModel)}:generateContent`;
-    const res = await fetchWithTimeout(endpointUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": cfg.apiKey,
+    const fetched = await fetchSafe(
+      endpointUrl,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": cfg.apiKey,
+        },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          ...(jsonMode
+            ? { generationConfig: { responseMimeType: "application/json" } }
+            : {}),
+        }),
       },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        ...(jsonMode
-          ? { generationConfig: { responseMimeType: "application/json" } }
-          : {}),
-      }),
-    });
+      timeoutMs,
+      "Gemini",
+      normalizedModel,
+    );
+    if (!fetched.ok) return fetched.err;
+    const { res } = fetched;
     if (!res.ok) {
       const rawBody = await res.text().catch(() => "");
       const { safeBody, apiMessage } = extractProviderError(
         rawBody,
         cfg.apiKey,
       );
-      logger.error("Gemini API error", {
+      logger.warn("Gemini API HTTP error", {
         model: normalizedModel,
         endpointUrl,
         status: res.status,
         apiMessage,
         responseBody: safeBody.slice(0, 2000),
       });
-      throw new HttpsError(
-        "failed-precondition",
-        apiMessage
-          ? `Gemini APIがエラーを返しました（HTTP ${res.status} / モデル: ${normalizedModel}）: ${apiMessage.slice(0, 400)}`
-          : `Gemini APIがエラーを返しました（HTTP ${res.status} / モデル: ${normalizedModel}）。APIキーとモデル名を確認してください。`,
-      );
+      return {
+        ok: false,
+        status: res.status,
+        apiMessage,
+        message: apiMessage
+          ? `Gemini APIエラー（HTTP ${res.status} / モデル: ${normalizedModel}）: ${apiMessage.slice(0, 400)}`
+          : `Gemini APIエラー（HTTP ${res.status} / モデル: ${normalizedModel}）。APIキーとモデル名を確認してください。`,
+      };
     }
-    const data: unknown = await res.json();
-    const text = (
-      data as {
-        candidates?: { content?: { parts?: { text?: string }[] } }[];
-      }
-    )?.candidates?.[0]?.content?.parts
-      ?.map((p) => p.text ?? "")
-      .join("");
+    const data: unknown = await res.json().catch(() => null);
+    const text = extractGeminiText(data);
     if (!text) {
-      throw new HttpsError("internal", "Geminiから応答が返りませんでした。");
+      logger.warn("Gemini empty response", { model: normalizedModel });
+      return {
+        ok: false,
+        status: res.status,
+        apiMessage: "",
+        message: `Geminiから応答テキストが返りませんでした（モデル: ${normalizedModel}）。`,
+      };
     }
-    return text;
+    return { ok: true, text };
   }
 
   const normalizedModel = cfg.model.trim();
-  const res = await fetchWithTimeout(
+  const fetched = await fetchSafe(
     "https://api.openai.com/v1/chat/completions",
     {
       method: "POST",
@@ -364,31 +423,44 @@ async function callAiProvider(
         ...(jsonMode ? { response_format: { type: "json_object" } } : {}),
       }),
     },
+    timeoutMs,
+    "OpenAI",
+    normalizedModel,
   );
+  if (!fetched.ok) return fetched.err;
+  const { res } = fetched;
   if (!res.ok) {
     const rawBody = await res.text().catch(() => "");
     const { safeBody, apiMessage } = extractProviderError(rawBody, cfg.apiKey);
-    logger.error("OpenAI API error", {
+    logger.warn("OpenAI API HTTP error", {
       model: normalizedModel,
       status: res.status,
       apiMessage,
       responseBody: safeBody.slice(0, 2000),
     });
-    throw new HttpsError(
-      "failed-precondition",
-      apiMessage
-        ? `OpenAI APIがエラーを返しました（HTTP ${res.status} / モデル: ${normalizedModel}）: ${apiMessage.slice(0, 400)}`
-        : `OpenAI APIがエラーを返しました（HTTP ${res.status} / モデル: ${normalizedModel}）。APIキーとモデル名を確認してください。`,
-    );
+    return {
+      ok: false,
+      status: res.status,
+      apiMessage,
+      message: apiMessage
+        ? `OpenAI APIエラー（HTTP ${res.status} / モデル: ${normalizedModel}）: ${apiMessage.slice(0, 400)}`
+        : `OpenAI APIエラー（HTTP ${res.status} / モデル: ${normalizedModel}）。APIキーとモデル名を確認してください。`,
+    };
   }
-  const data: unknown = await res.json();
+  const data: unknown = await res.json().catch(() => null);
   const text = (
-    data as { choices?: { message?: { content?: string } }[] }
+    data as { choices?: { message?: { content?: string } }[] } | null
   )?.choices?.[0]?.message?.content;
   if (!text) {
-    throw new HttpsError("internal", "OpenAIから応答が返りませんでした。");
+    logger.warn("OpenAI empty response", { model: normalizedModel });
+    return {
+      ok: false,
+      status: res.status,
+      apiMessage: "",
+      message: `OpenAIから応答テキストが返りませんでした（モデル: ${normalizedModel}）。`,
+    };
   }
-  return text;
+  return { ok: true, text };
 }
 
 export const getAiSettings = onCall(
@@ -481,32 +553,49 @@ export const deleteAiKey = onCall({ cors: true }, async (request) => {
 });
 
 export const testAiConnection = onCall(
-  { secrets: [AI_KEY_ENCRYPTION_SECRET], cors: true },
+  { secrets: [AI_KEY_ENCRYPTION_SECRET], cors: true, timeoutSeconds: 60 },
   async (request) => {
     const uid = requireUid(request.auth);
-    const cfg = await loadAiConfig(uid);
-    if (!cfg.hasKey) {
-      return {
-        ok: false,
-        message: "APIキーが保存されていません。先にキーを入力して保存してください。",
-      };
-    }
     try {
-      await callAiProvider(
+      const cfg = await loadAiConfig(uid);
+      if (!cfg.hasKey) {
+        return {
+          ok: false,
+          status: null,
+          message: "APIキーが保存されていません。先にキーを入力して保存してください。",
+        };
+      }
+      const res = await invokeAiProvider(
         cfg,
         "接続テストです。「OK」とだけ返してください。",
         false,
+        TEST_AI_TIMEOUT_MS,
       );
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          message: res.message,
+        };
+      }
+      const normalizedModel =
+        cfg.provider === "gemini"
+          ? cfg.model.trim().replace(/^models\//i, "")
+          : cfg.model.trim();
       return {
         ok: true,
-        message: `接続できました（${cfg.provider === "gemini" ? "Gemini" : "OpenAI"}／${cfg.model}）。`,
+        status: 200,
+        message: `接続できました（${cfg.provider === "gemini" ? "Gemini" : "OpenAI"}／${normalizedModel}）。`,
       };
     } catch (e) {
+      const detail = e instanceof Error ? e.message : String(e);
+      logger.error("Unexpected testAiConnection failure", { uid, detail });
       return {
         ok: false,
+        status: null,
         message:
-          e instanceof Error
-            ? e.message
+          detail && detail !== "internal"
+            ? `接続テストでエラーが発生しました: ${detail}`
             : "接続テストに失敗しました。時間をおいてもう一度お試しください。",
       };
     }
@@ -514,7 +603,7 @@ export const testAiConnection = onCall(
 );
 
 export const suggestPhotoCaptionAi = onCall(
-  { secrets: [AI_KEY_ENCRYPTION_SECRET], cors: true },
+  { secrets: [AI_KEY_ENCRYPTION_SECRET], cors: true, timeoutSeconds: 120 },
   async (request) => {
     const uid = requireUid(request.auth);
     const parsed = z
@@ -591,7 +680,11 @@ export const suggestPhotoCaptionAi = onCall(
       '- JSONのみを返すこと: {"caption":"キャプション案","reason":"根拠"}',
     ].join("\n");
 
-    const raw = await callAiProvider(cfg, prompt, true);
+    const aiRes = await invokeAiProvider(cfg, prompt, true, AI_TIMEOUT_MS);
+    if (!aiRes.ok) {
+      throw new HttpsError("failed-precondition", aiRes.message);
+    }
+    const raw = aiRes.text;
     const parsedSchema = z.object({
       caption: z.string().trim().min(1),
       reason: z.string().trim().default("AIが日付とメモから提案しました"),
@@ -621,7 +714,7 @@ export const suggestPhotoCaptionAi = onCall(
 );
 
 export const buildAiDraft = onCall(
-  { secrets: [AI_KEY_ENCRYPTION_SECRET], cors: true },
+  { secrets: [AI_KEY_ENCRYPTION_SECRET], cors: true, timeoutSeconds: 120 },
   async (request) => {
     const uid = requireUid(request.auth);
     const parsed = z
@@ -767,7 +860,11 @@ export const buildAiDraft = onCall(
       '{"assignments":[{"memoId":1,"block":"main"}],"blocks":{"main":[{"text":"段落の文章","memoIds":[1],"captionIds":[]}],"notice":[],"request":[],"message":[]}}',
     ].join("\n");
 
-    const raw = await callAiProvider(cfg, prompt, true);
+    const aiRes = await invokeAiProvider(cfg, prompt, true, AI_TIMEOUT_MS);
+    if (!aiRes.ok) {
+      throw new HttpsError("failed-precondition", aiRes.message);
+    }
+    const raw = aiRes.text;
     const aiShape = z.object({
       assignments: z
         .array(z.object({ memoId: z.number(), block: memoBlockEnum }))
