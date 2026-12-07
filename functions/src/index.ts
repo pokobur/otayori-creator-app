@@ -3,7 +3,7 @@ import { initializeApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 import { getStorage } from "firebase-admin/storage";
 import { defineSecret } from "firebase-functions/params";
-import { setGlobalOptions } from "firebase-functions/v2";
+import { logger, setGlobalOptions } from "firebase-functions/v2";
 import { HttpsError, onCall } from "firebase-functions/v2/https";
 import { z } from "zod";
 
@@ -274,32 +274,65 @@ async function fetchWithTimeout(
   }
 }
 
+function extractProviderError(
+  rawBody: string,
+  apiKey: string,
+): { safeBody: string; apiMessage: string } {
+  const safeBody = apiKey ? rawBody.split(apiKey).join("[REDACTED]") : rawBody;
+  let apiMessage = "";
+  try {
+    const parsed = JSON.parse(safeBody) as { error?: { message?: unknown } };
+    if (typeof parsed?.error?.message === "string") {
+      apiMessage = parsed.error.message.trim();
+    }
+  } catch {
+    // Non-JSON error body
+  }
+  if (!apiMessage && safeBody.trim()) {
+    apiMessage = safeBody.trim().replace(/\s+/g, " ").slice(0, 300);
+  }
+  return { safeBody, apiMessage };
+}
+
 async function callAiProvider(
   cfg: AiConfig,
   prompt: string,
   jsonMode: boolean,
 ): Promise<string> {
   if (cfg.provider === "gemini") {
-    const res = await fetchWithTimeout(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cfg.model)}:generateContent`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": cfg.apiKey,
-        },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          ...(jsonMode
-            ? { generationConfig: { responseMimeType: "application/json" } }
-            : {}),
-        }),
+    const normalizedModel = cfg.model.trim().replace(/^models\//i, "");
+    const endpointUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(normalizedModel)}:generateContent`;
+    const res = await fetchWithTimeout(endpointUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": cfg.apiKey,
       },
-    );
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        ...(jsonMode
+          ? { generationConfig: { responseMimeType: "application/json" } }
+          : {}),
+      }),
+    });
     if (!res.ok) {
+      const rawBody = await res.text().catch(() => "");
+      const { safeBody, apiMessage } = extractProviderError(
+        rawBody,
+        cfg.apiKey,
+      );
+      logger.error("Gemini API error", {
+        model: normalizedModel,
+        endpointUrl,
+        status: res.status,
+        apiMessage,
+        responseBody: safeBody.slice(0, 2000),
+      });
       throw new HttpsError(
         "failed-precondition",
-        `Gemini APIがエラーを返しました（HTTP ${res.status}）。APIキーとモデル名を確認してください。`,
+        apiMessage
+          ? `Gemini APIがエラーを返しました（HTTP ${res.status} / モデル: ${normalizedModel}）: ${apiMessage.slice(0, 400)}`
+          : `Gemini APIがエラーを返しました（HTTP ${res.status} / モデル: ${normalizedModel}）。APIキーとモデル名を確認してください。`,
       );
     }
     const data: unknown = await res.json();
@@ -316,6 +349,7 @@ async function callAiProvider(
     return text;
   }
 
+  const normalizedModel = cfg.model.trim();
   const res = await fetchWithTimeout(
     "https://api.openai.com/v1/chat/completions",
     {
@@ -325,16 +359,26 @@ async function callAiProvider(
         Authorization: `Bearer ${cfg.apiKey}`,
       },
       body: JSON.stringify({
-        model: cfg.model,
+        model: normalizedModel,
         messages: [{ role: "user", content: prompt }],
         ...(jsonMode ? { response_format: { type: "json_object" } } : {}),
       }),
     },
   );
   if (!res.ok) {
+    const rawBody = await res.text().catch(() => "");
+    const { safeBody, apiMessage } = extractProviderError(rawBody, cfg.apiKey);
+    logger.error("OpenAI API error", {
+      model: normalizedModel,
+      status: res.status,
+      apiMessage,
+      responseBody: safeBody.slice(0, 2000),
+    });
     throw new HttpsError(
       "failed-precondition",
-      `OpenAI APIがエラーを返しました（HTTP ${res.status}）。APIキーとモデル名を確認してください。`,
+      apiMessage
+        ? `OpenAI APIがエラーを返しました（HTTP ${res.status} / モデル: ${normalizedModel}）: ${apiMessage.slice(0, 400)}`
+        : `OpenAI APIがエラーを返しました（HTTP ${res.status} / モデル: ${normalizedModel}）。APIキーとモデル名を確認してください。`,
     );
   }
   const data: unknown = await res.json();
