@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { initializeApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
+import { getStorage } from "firebase-admin/storage";
 import { defineSecret } from "firebase-functions/params";
 import { setGlobalOptions } from "firebase-functions/v2";
 import { HttpsError, onCall } from "firebase-functions/v2/https";
@@ -880,3 +881,33 @@ export const buildAiDraft = onCall(
     };
   },
 );
+
+export const getPhotoBase64 = onCall({ cors: true }, async (request) => {
+  const uid = requireUid(request.auth);
+  const parsed = z
+    .object({ storagePath: z.string().min(1).max(500) })
+    .safeParse(request.data ?? {});
+  if (!parsed.success) {
+    throw new HttpsError("invalid-argument", "storagePathが不正です。");
+  }
+  const { storagePath } = parsed.data;
+  if (
+    !storagePath.startsWith(`users/${uid}/photos/`) ||
+    storagePath.includes("..")
+  ) {
+    throw new HttpsError("permission-denied", "この写真にはアクセスできません。");
+  }
+  const file = getStorage().bucket().file(storagePath);
+  const [exists] = await file.exists();
+  if (!exists) {
+    throw new HttpsError("not-found", "写真データが見つかりませんでした。");
+  }
+  const [[buf], [meta]] = await Promise.all([
+    file.download(),
+    file.getMetadata(),
+  ]);
+  return {
+    dataBase64: buf.toString("base64"),
+    mimeType: String(meta.contentType || "image/png"),
+  };
+});

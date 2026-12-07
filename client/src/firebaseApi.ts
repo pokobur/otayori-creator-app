@@ -195,6 +195,19 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+async function fetchPhotoBase64ViaFn(
+  storagePath: string,
+): Promise<{ dataBase64: string; mimeType: string }> {
+  return callFn<
+    { storagePath: string },
+    { dataBase64: string; mimeType: string }
+  >(
+    "getPhotoBase64",
+    { storagePath },
+    "写真データを取得できませんでした。",
+  );
+}
+
 async function resolvePhotoUrl(storagePath: string): Promise<string> {
   const cached = photoDataUrlCache.get(storagePath);
   if (cached) return cached;
@@ -207,7 +220,17 @@ async function resolvePhotoUrl(storagePath: string): Promise<string> {
       return dataUrl;
     }
   } catch {
-    // Fall back to download URL if direct blob fetch fails.
+    // Fall through to Cloud Function proxy (avoids bucket CORS requirements).
+  }
+  try {
+    const res = await fetchPhotoBase64ViaFn(storagePath);
+    if (res.dataBase64) {
+      const dataUrl = `data:${res.mimeType || "image/png"};base64,${res.dataBase64}`;
+      photoDataUrlCache.set(storagePath, dataUrl);
+      return dataUrl;
+    }
+  } catch {
+    // Fall back to download URL as last resort.
   }
   return getDownloadURL(objRef);
 }
@@ -1011,7 +1034,12 @@ export const firebaseApi = {
           const blob = await getBlob(ref(storage, p.storagePath));
           dataBase64 = await blobToBase64(blob);
         } catch {
-          dataBase64 = "";
+          try {
+            const res = await fetchPhotoBase64ViaFn(p.storagePath);
+            dataBase64 = res.dataBase64;
+          } catch {
+            dataBase64 = "";
+          }
         }
         return {
           id: p.id,
