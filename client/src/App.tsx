@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { SafeAreaTopScrim, actionFields, fileToBase64 } from "./sdk";
+import { SafeAreaTopScrim, actionFields } from "./sdk";
+import { preparePhotoAssets } from "./photoAssets";
 import {
 ArrowDown,
 ArrowLeft,
@@ -14,6 +15,7 @@ Download,
 Eye,
 FileText,
 FolderUp,
+GripVertical,
 Home,
 ImagePlus,
 LayoutGrid,
@@ -98,11 +100,6 @@ function formatEventDate(date: string): string {
   return `${d.getMonth() + 1}月${d.getDate()}日（${WEEKDAYS[d.getDay()]}）`;
 }
 
-function reiwaFiscalYear(year: number, month: number): string {
-  const fy = month >= 4 ? year : year - 1;
-  return `令和${fy - 2018}年度`;
-}
-
 function todayIsoDate(): string {
   const d = new Date();
   const y = d.getFullYear();
@@ -111,23 +108,53 @@ function todayIsoDate(): string {
   return `${y}-${m}-${day}`;
 }
 
-async function prepareImage(file: File): Promise<{ dataBase64: string; mimeType: string }> {
-  try {
-    const bitmap = await createImageBitmap(file);
-    const maxDim = 1600;
-    const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
-    if (scale >= 1 && file.size < 2_500_000) return fileToBase64(file);
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.round(bitmap.width * scale);
-    canvas.height = Math.round(bitmap.height * scale);
-    const ctx2d = canvas.getContext("2d");
-    if (!ctx2d) return fileToBase64(file);
-    ctx2d.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
-    return { dataBase64: dataUrl.split(",")[1] ?? "", mimeType: "image/jpeg" };
-  } catch {
-    return fileToBase64(file);
+type AutoSaveStatus = "idle" | "pending" | "saving" | "saved" | "error";
+
+function SaveStatusBadge({ status }: { status: AutoSaveStatus }) {
+  if (status === "idle") return null;
+  if (status === "pending") {
+    return (
+      <span className="text-xs font-bold text-[var(--dim)]" role="status">
+        変更あり（まもなく自動保存…）
+      </span>
+    );
   }
+  if (status === "saving") {
+    return (
+      <span className="text-xs font-bold text-[var(--accent)]" role="status">
+        保存中…
+      </span>
+    );
+  }
+  if (status === "saved") {
+    return (
+      <span className="inline-flex items-center gap-1 text-xs font-bold text-[var(--accent)]" role="status">
+        <CheckCircle2 size={14} /> 自動保存済み
+      </span>
+    );
+  }
+  return (
+    <span className="text-xs font-bold text-[var(--warn)]" role="status">
+      保存に失敗しました
+    </span>
+  );
+}
+
+function reorderList<T>(items: T[], fromIndex: number, toIndex: number): T[] {
+  if (
+    fromIndex === toIndex ||
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= items.length ||
+    toIndex >= items.length
+  ) {
+    return items;
+  }
+  const next = [...items];
+  const [moved] = next.splice(fromIndex, 1);
+  if (!moved) return items;
+  next.splice(toIndex, 0, moved);
+  return next;
 }
 
 function SectionTitle({ children }: { children: string }) {
@@ -357,14 +384,18 @@ function PhotoCard({ photo, aiReady }: { photo: Photo; aiReady: boolean }) {
   const [suggestError, setSuggestError] = useState<string | null>(null);
   const [editingSuggestion, setEditingSuggestion] = useState(false);
   const [editedSuggestion, setEditedSuggestion] = useState("");
+  const [captionSaveStatus, setCaptionSaveStatus] = useState<AutoSaveStatus>("idle");
+  const captionTimerRef = useRef<number | null>(null);
+  const latestCaptionRef = useRef({ caption: photo.caption, saved: photo.caption });
 
   useEffect(() => {
     setCaption(photo.caption);
+    latestCaptionRef.current = { caption: photo.caption, saved: photo.caption };
     if (photo.caption.trim()) {
       setSuggestion(null);
       setEditingSuggestion(false);
     }
-  }, [photo.caption]);
+  }, [photo.id, photo.caption]);
 
   useEffect(() => {
     setItemDate(photo.itemDate);
@@ -373,14 +404,37 @@ function PhotoCard({ photo, aiReady }: { photo: Photo; aiReady: boolean }) {
   const save = useMutation({
     mutationFn: async (nextCaption: string) =>
       api.updatePhotoCaption({ id: photo.id, caption: nextCaption }),
-    onSuccess: () => {
+    onMutate: () => setCaptionSaveStatus("saving"),
+    onSuccess: (_res, nextCaption) => {
+      latestCaptionRef.current.saved = nextCaption;
+      setCaptionSaveStatus("saved");
       setSuggestion(null);
       setEditingSuggestion(false);
       setSuggestError(null);
       queryClient.invalidateQueries({ queryKey: ["photos"] });
     },
-    onError: (e) => setError(e instanceof Error ? e.message : "保存できませんでした"),
+    onError: (e) => {
+      setCaptionSaveStatus("error");
+      setError(e instanceof Error ? e.message : "保存できませんでした");
+    },
   });
+
+  const flushCaption = useCallback(() => {
+    if (captionTimerRef.current !== null) {
+      window.clearTimeout(captionTimerRef.current);
+      captionTimerRef.current = null;
+    }
+    const { caption: cur, saved } = latestCaptionRef.current;
+    if (cur !== saved) {
+      latestCaptionRef.current.saved = cur;
+      void api
+        .updatePhotoCaption({ id: photo.id, caption: cur })
+        .then(() => queryClient.invalidateQueries({ queryKey: ["photos"] }))
+        .catch(() => undefined);
+    }
+  }, [photo.id, queryClient]);
+
+  useEffect(() => () => flushCaption(), [flushCaption]);
   const saveDate = useMutation({
     mutationFn: async (nextDate: string) =>
       api.updatePhotoDate({ id: photo.id, itemDate: nextDate }),
@@ -408,8 +462,13 @@ function PhotoCard({ photo, aiReady }: { photo: Photo; aiReady: boolean }) {
   });
 
   const acceptCaption = (value: string) => {
+    if (captionTimerRef.current !== null) {
+      window.clearTimeout(captionTimerRef.current);
+      captionTimerRef.current = null;
+    }
     setError(null);
     setCaption(value);
+    latestCaptionRef.current.caption = value;
     save.mutate(value);
   };
 
@@ -417,7 +476,13 @@ function PhotoCard({ photo, aiReady }: { photo: Photo; aiReady: boolean }) {
 
   return (
     <figure className="overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
-      <img src={photo.url} alt={photo.caption || "おたより用の写真"} className="aspect-[4/3] w-full object-cover" />
+      <img
+        src={photo.thumbUrl || photo.url}
+        alt={photo.caption || "おたより用の写真"}
+        loading="lazy"
+        decoding="async"
+        className="aspect-[4/3] w-full object-cover"
+      />
       <figcaption className="flex flex-col gap-2 p-2.5">
         <div className="flex items-center justify-between gap-2">
           <label className="flex min-w-0 flex-1 items-center gap-1.5 text-xs font-bold text-[var(--dim)]">
@@ -447,9 +512,33 @@ function PhotoCard({ photo, aiReady }: { photo: Photo; aiReady: boolean }) {
             {...FIELDS.updatePhotoCaption.caption}
             aria-label="写真の一言キャプション"
             value={caption}
-            onChange={(e) => setCaption(e.target.value)}
+            onChange={(e) => {
+              const nextVal = e.target.value;
+              setCaption(nextVal);
+              latestCaptionRef.current.caption = nextVal;
+              if (captionTimerRef.current !== null) {
+                window.clearTimeout(captionTimerRef.current);
+              }
+              setCaptionSaveStatus("pending");
+              captionTimerRef.current = window.setTimeout(() => {
+                captionTimerRef.current = null;
+                if (latestCaptionRef.current.caption !== latestCaptionRef.current.saved) {
+                  setError(null);
+                  save.mutate(latestCaptionRef.current.caption);
+                } else {
+                  setCaptionSaveStatus("saved");
+                }
+              }, 700);
+            }}
             onBlur={() => {
-              if (caption !== photo.caption) save.mutate(caption);
+              if (captionTimerRef.current !== null) {
+                window.clearTimeout(captionTimerRef.current);
+                captionTimerRef.current = null;
+              }
+              if (caption !== latestCaptionRef.current.saved) {
+                setError(null);
+                save.mutate(caption);
+              }
             }}
             placeholder="一言キャプション"
             className="min-w-0 flex-1 rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-sm text-[var(--text)]"
@@ -601,6 +690,11 @@ function PhotoCard({ photo, aiReady }: { photo: Photo; aiReady: boolean }) {
             )}
           </div>
         )}
+        {captionSaveStatus !== "idle" && (
+          <div className="flex justify-end">
+            <SaveStatusBadge status={captionSaveStatus} />
+          </div>
+        )}
         <ErrorNote message={error} />
       </figcaption>
     </figure>
@@ -650,11 +744,17 @@ function MaterialsTab({ issue, usePhotos }: { issue: Issue; usePhotos: boolean }
     try {
       const date = todayIsoDate();
       for (const file of Array.from(files)) {
-        const prepared = await prepareImage(file);
+        const prepared = await preparePhotoAssets(file);
         await api.addPhoto({
           issueId: issue.id,
           dataBase64: prepared.dataBase64,
           mimeType: prepared.mimeType,
+          ...(prepared.thumbBase64
+            ? {
+                thumbBase64: prepared.thumbBase64,
+                thumbMimeType: prepared.thumbMimeType,
+              }
+            : {}),
           caption: "",
           itemDate: date,
         });
@@ -808,18 +908,53 @@ function DraftTab({
   const [savedNote, setSavedNote] = useState<string | null>(null);
   const [confirmBlock, setConfirmBlock] = useState<MemoBlockKey | null>(null);
   const [blockError, setBlockError] = useState<string | null>(null);
+  const [draftSaveStatus, setDraftSaveStatus] = useState<AutoSaveStatus>("idle");
+  const draftDirtyRef = useRef(false);
+  const draftTimerRef = useRef<number | null>(null);
+  const draftMountedRef = useRef(true);
+  const draftSaveSeqRef = useRef(0);
+  const latestDraftRef = useRef({
+    issueId: issue.id,
+    heading: issue.heading,
+    mainText: issue.mainText,
+    noticeText: issue.noticeText,
+    requestText: issue.requestText,
+    messageText: issue.messageText,
+  });
 
   useEffect(() => {
+    draftMountedRef.current = true;
+    return () => {
+      draftMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (draftTimerRef.current !== null) {
+      window.clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
+    }
     setHeading(issue.heading);
     setMainText(issue.mainText);
     setNoticeText(issue.noticeText);
     setRequestText(issue.requestText);
     setMessageText(issue.messageText);
+    latestDraftRef.current = {
+      issueId: issue.id,
+      heading: issue.heading,
+      mainText: issue.mainText,
+      noticeText: issue.noticeText,
+      requestText: issue.requestText,
+      messageText: issue.messageText,
+    };
+    draftDirtyRef.current = false;
+    setDraftSaveStatus("idle");
     setDraft(null);
     setSavedNote(null);
     setConfirmBlock(null);
     setAiError(null);
-  }, [issue.id, issue.heading, issue.mainText, issue.noticeText, issue.requestText, issue.messageText]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [issue.id]);
 
   const template =
     templates.find((t) => t.id === issue.templateId) ?? templates[0] ?? null;
@@ -880,22 +1015,104 @@ function DraftTab({
       setAiError(e instanceof Error ? e.message : "AIで下書きを作れませんでした"),
   });
   const save = useMutation({
-    mutationFn: async () =>
-      api.updateIssue({ id: issue.id, heading, mainText, noticeText, requestText, messageText }),
-    onSuccess: () => {
-      setSavedNote("保存しました。プレビュータブで完成形を確認できます。");
-      queryClient.invalidateQueries({ queryKey: ["issues"] });
+    mutationFn: async (snap: typeof latestDraftRef.current) =>
+      api.updateIssue({
+        id: snap.issueId,
+        heading: snap.heading,
+        mainText: snap.mainText,
+        noticeText: snap.noticeText,
+        requestText: snap.requestText,
+        messageText: snap.messageText,
+      }),
+    onMutate: () => {
+      if (draftMountedRef.current) setDraftSaveStatus("saving");
     },
-    onError: (e) => setError(e instanceof Error ? e.message : "保存できませんでした"),
+    onSuccess: (_res, snap) => {
+      queryClient.invalidateQueries({ queryKey: ["issues"] });
+      if (!draftMountedRef.current) return;
+      const cur = latestDraftRef.current;
+      const unchangedSinceSnap =
+        cur.issueId === snap.issueId &&
+        cur.heading === snap.heading &&
+        cur.mainText === snap.mainText &&
+        cur.noticeText === snap.noticeText &&
+        cur.requestText === snap.requestText &&
+        cur.messageText === snap.messageText;
+      if (unchangedSinceSnap) {
+        draftDirtyRef.current = false;
+        setDraftSaveStatus("saved");
+        setSavedNote("保存しました。完成形タブで確認できます。");
+      }
+    },
+    onError: (e) => {
+      if (!draftMountedRef.current) return;
+      setDraftSaveStatus("error");
+      setError(e instanceof Error ? e.message : "保存できませんでした");
+    },
   });
+
+  const flushDraftSave = useCallback(() => {
+    if (draftTimerRef.current !== null) {
+      window.clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
+    }
+    if (!draftDirtyRef.current) return;
+    const snap = { ...latestDraftRef.current };
+    draftDirtyRef.current = false;
+    void api
+      .updateIssue({
+        id: snap.issueId,
+        heading: snap.heading,
+        mainText: snap.mainText,
+        noticeText: snap.noticeText,
+        requestText: snap.requestText,
+        messageText: snap.messageText,
+      })
+      .then(() => queryClient.invalidateQueries({ queryKey: ["issues"] }))
+      .catch(() => undefined);
+  }, [queryClient]);
+
+  useEffect(() => () => flushDraftSave(), [flushDraftSave]);
+
+  const scheduleDraftSave = (immediate = false) => {
+    if (draftTimerRef.current !== null) {
+      window.clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
+    }
+    draftDirtyRef.current = true;
+    draftSaveSeqRef.current += 1;
+    setSavedNote(null);
+    setError(null);
+    if (immediate) {
+      save.mutate({ ...latestDraftRef.current });
+      return;
+    }
+    setDraftSaveStatus("pending");
+    draftTimerRef.current = window.setTimeout(() => {
+      draftTimerRef.current = null;
+      if (draftDirtyRef.current) {
+        save.mutate({ ...latestDraftRef.current });
+      }
+    }, 800);
+  };
 
   const fieldOf = (b: MemoBlockKey): string =>
     b === "main" ? mainText : b === "notice" ? noticeText : b === "request" ? requestText : messageText;
-  const setFieldOf = (b: MemoBlockKey, v: string) => {
-    if (b === "main") setMainText(v);
-    else if (b === "notice") setNoticeText(v);
-    else if (b === "request") setRequestText(v);
-    else setMessageText(v);
+  const setFieldOf = (b: MemoBlockKey, v: string, immediate = false) => {
+    if (b === "main") {
+      setMainText(v);
+      latestDraftRef.current.mainText = v;
+    } else if (b === "notice") {
+      setNoticeText(v);
+      latestDraftRef.current.noticeText = v;
+    } else if (b === "request") {
+      setRequestText(v);
+      latestDraftRef.current.requestText = v;
+    } else {
+      setMessageText(v);
+      latestDraftRef.current.messageText = v;
+    }
+    scheduleDraftSave(immediate);
   };
   const draftOf = (b: MemoBlockKey): string => {
     if (!draft) return "";
@@ -911,9 +1128,12 @@ function DraftTab({
     const text = draftOf(b);
     if (!text) return;
     const cur = fieldOf(b);
-    setFieldOf(b, mode === "append" && cur.trim() ? `${cur.trimEnd()}\n\n${text}` : text);
+    setFieldOf(
+      b,
+      mode === "append" && cur.trim() ? `${cur.trimEnd()}\n\n${text}` : text,
+      true,
+    );
     setConfirmBlock(null);
-    setSavedNote(null);
   };
   const onApplyClick = (b: MemoBlockKey) => {
     if (fieldOf(b).trim()) setConfirmBlock(b);
@@ -1204,7 +1424,12 @@ function DraftTab({
             {...FIELDS.updateIssue.heading}
             aria-label="メイン文章の見出し"
             value={heading}
-            onChange={(e) => setHeading(e.target.value)}
+            onChange={(e) => {
+              const v = e.target.value;
+              setHeading(v);
+              latestDraftRef.current.heading = v;
+              scheduleDraftSave();
+            }}
             placeholder="例：1月の保育について"
             className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[var(--text)]"
           />
@@ -1215,7 +1440,7 @@ function DraftTab({
             {...FIELDS.updateIssue.mainText}
             aria-label="本文"
             value={mainText}
-            onChange={(e) => setMainText(e.target.value)}
+            onChange={(e) => setFieldOf("main", e.target.value)}
             rows={12}
             placeholder="ここにメイン文章を書きます。上のたたき台を入れるところから始めるのがおすすめです。"
             className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm leading-relaxed text-[var(--text)]"
@@ -1230,7 +1455,7 @@ function DraftTab({
             {...FIELDS.updateIssue.noticeText}
             aria-label="お知らせ文"
             value={noticeText}
-            onChange={(e) => setNoticeText(e.target.value)}
+            onChange={(e) => setFieldOf("notice", e.target.value)}
             rows={3}
             placeholder="例：来月から利用時間が変わります。詳しくは配布プリントをご覧ください。"
             className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm leading-relaxed text-[var(--text)]"
@@ -1242,7 +1467,7 @@ function DraftTab({
             {...FIELDS.updateIssue.requestText}
             aria-label="お願い・持ち物の文"
             value={requestText}
-            onChange={(e) => setRequestText(e.target.value)}
+            onChange={(e) => setFieldOf("request", e.target.value)}
             rows={3}
             placeholder="例：水筒と着替えを毎日持たせてください。申込書の締切は15日です。"
             className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm leading-relaxed text-[var(--text)]"
@@ -1254,26 +1479,29 @@ function DraftTab({
             {...FIELDS.updateIssue.messageText}
             aria-label="ひとことメッセージ"
             value={messageText}
-            onChange={(e) => setMessageText(e.target.value)}
+            onChange={(e) => setFieldOf("message", e.target.value)}
             rows={2}
             placeholder="例：寒い日が続きます。体調に気をつけて、元気に過ごしましょう。"
             className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm leading-relaxed text-[var(--text)]"
           />
         </label>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
             disabled={save.isPending}
             onClick={() => {
               setError(null);
               setSavedNote(null);
-              save.mutate();
+              scheduleDraftSave(true);
             }}
             className="rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2 text-sm font-bold text-white disabled:opacity-50"
           >
             本文を保存
           </button>
-          {savedNote && <p className="text-sm text-[var(--accent)]">{savedNote}</p>}
+          <SaveStatusBadge status={draftSaveStatus} />
+          {savedNote && draftSaveStatus !== "saved" && (
+            <p className="text-sm text-[var(--accent)]">{savedNote}</p>
+          )}
         </div>
         <ErrorNote message={error} />
       </section>
@@ -1912,23 +2140,96 @@ function SettingsTab({
   const [contact, setContact] = useState(contactText);
   const [photosOn, setPhotosOn] = useState(usePhotos);
   const [settingsError, setSettingsError] = useState<string | null>(null);
-  const [settingsNote, setSettingsNote] = useState<string | null>(null);
+  const [settingsSaveStatus, setSettingsSaveStatus] = useState<AutoSaveStatus>("idle");
+  const settingsDirtyRef = useRef(false);
+  const settingsTimerRef = useRef<number | null>(null);
+  const settingsMountedRef = useRef(true);
+  const latestSettingsRef = useRef({
+    facilityName,
+    contactText,
+    usePhotos,
+  });
 
   useEffect(() => {
+    settingsMountedRef.current = true;
+    return () => {
+      settingsMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (settingsDirtyRef.current) return;
     setFacility(facilityName);
     setContact(contactText);
     setPhotosOn(usePhotos);
+    latestSettingsRef.current = { facilityName, contactText, usePhotos };
   }, [facilityName, contactText, usePhotos]);
 
   const saveSettings = useMutation({
-    mutationFn: async () =>
-      api.updateSettings({ facilityName: facility, contactText: contact, usePhotos: photosOn }),
-    onSuccess: () => {
-      setSettingsNote("施設設定を保存しました。");
-      queryClient.invalidateQueries({ queryKey: ["settings"] });
+    mutationFn: async (snap: typeof latestSettingsRef.current) =>
+      api.updateSettings({
+        facilityName: snap.facilityName,
+        contactText: snap.contactText,
+        usePhotos: snap.usePhotos,
+      }),
+    onMutate: () => {
+      if (settingsMountedRef.current) setSettingsSaveStatus("saving");
     },
-    onError: (e) => setSettingsError(e instanceof Error ? e.message : "保存できませんでした"),
+    onSuccess: (_res, snap) => {
+      queryClient.invalidateQueries({ queryKey: ["settings"] });
+      if (!settingsMountedRef.current) return;
+      const cur = latestSettingsRef.current;
+      if (
+        cur.facilityName === snap.facilityName &&
+        cur.contactText === snap.contactText &&
+        cur.usePhotos === snap.usePhotos
+      ) {
+        settingsDirtyRef.current = false;
+        setSettingsSaveStatus("saved");
+      }
+    },
+    onError: (e) => {
+      if (!settingsMountedRef.current) return;
+      setSettingsSaveStatus("error");
+      setSettingsError(e instanceof Error ? e.message : "保存できませんでした");
+    },
   });
+
+  const flushSettingsSave = useCallback(() => {
+    if (settingsTimerRef.current !== null) {
+      window.clearTimeout(settingsTimerRef.current);
+      settingsTimerRef.current = null;
+    }
+    if (!settingsDirtyRef.current) return;
+    const snap = { ...latestSettingsRef.current };
+    settingsDirtyRef.current = false;
+    void api
+      .updateSettings(snap)
+      .then(() => queryClient.invalidateQueries({ queryKey: ["settings"] }))
+      .catch(() => undefined);
+  }, [queryClient]);
+
+  useEffect(() => () => flushSettingsSave(), [flushSettingsSave]);
+
+  const scheduleSettingsSave = (immediate = false) => {
+    if (settingsTimerRef.current !== null) {
+      window.clearTimeout(settingsTimerRef.current);
+      settingsTimerRef.current = null;
+    }
+    settingsDirtyRef.current = true;
+    setSettingsError(null);
+    if (immediate) {
+      saveSettings.mutate({ ...latestSettingsRef.current });
+      return;
+    }
+    setSettingsSaveStatus("pending");
+    settingsTimerRef.current = window.setTimeout(() => {
+      settingsTimerRef.current = null;
+      if (settingsDirtyRef.current) {
+        saveSettings.mutate({ ...latestSettingsRef.current });
+      }
+    }, 700);
+  };
 
   return (
     <div className="flex flex-col gap-6">
@@ -1959,7 +2260,12 @@ function SettingsTab({
             {...FIELDS.updateSettings.facilityName}
             aria-label="施設名"
             value={facility}
-            onChange={(e) => setFacility(e.target.value)}
+            onChange={(e) => {
+              const v = e.target.value;
+              setFacility(v);
+              latestSettingsRef.current.facilityName = v;
+              scheduleSettingsSave();
+            }}
             placeholder="例：KIRACCO美原"
             className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[var(--text)]"
           />
@@ -1970,7 +2276,12 @@ function SettingsTab({
             {...FIELDS.updateSettings.contactText}
             aria-label="連絡先"
             value={contact}
-            onChange={(e) => setContact(e.target.value)}
+            onChange={(e) => {
+              const v = e.target.value;
+              setContact(v);
+              latestSettingsRef.current.contactText = v;
+              scheduleSettingsSave();
+            }}
             rows={2}
             placeholder="例：電話 042-000-0000／メール example@example.jp"
             className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[var(--text)]"
@@ -1980,7 +2291,12 @@ function SettingsTab({
           <input
             type="checkbox"
             checked={photosOn}
-            onChange={(e) => setPhotosOn(e.target.checked)}
+            onChange={(e) => {
+              const v = e.target.checked;
+              setPhotosOn(v);
+              latestSettingsRef.current.usePhotos = v;
+              scheduleSettingsSave(true);
+            }}
             className="h-5 w-5"
           />
           写真を使う（オフにすると写真の追加・表示のUIがすべて隠れます）
@@ -1989,16 +2305,12 @@ function SettingsTab({
           <button
             type="button"
             disabled={saveSettings.isPending}
-            onClick={() => {
-              setSettingsError(null);
-              setSettingsNote(null);
-              saveSettings.mutate();
-            }}
+            onClick={() => scheduleSettingsSave(true)}
             className="rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2 text-sm font-bold text-white disabled:opacity-50"
           >
             施設設定を保存
           </button>
-          {settingsNote && <p className="text-sm text-[var(--accent)]">{settingsNote}</p>}
+          <SaveStatusBadge status={settingsSaveStatus} />
         </div>
         <ErrorNote message={settingsError} />
       </section>
@@ -2013,9 +2325,20 @@ function SettingsTab({
 
 function DataTab({ issue }: { issue: Issue }) {
   const queryClient = useQueryClient();
+  const [fiscalYear, setFiscalYear] = useState(issue.fiscalYear);
   const [issueLabel, setIssueLabel] = useState(issue.issueLabel);
   const [publishDate, setPublishDate] = useState(issue.publishDate);
   const [metaError, setMetaError] = useState<string | null>(null);
+  const [metaSaveStatus, setMetaSaveStatus] = useState<AutoSaveStatus>("idle");
+  const metaDirtyRef = useRef(false);
+  const metaTimerRef = useRef<number | null>(null);
+  const metaMountedRef = useRef(true);
+  const latestMetaRef = useRef({
+    issueId: issue.id,
+    fiscalYear: issue.fiscalYear,
+    issueLabel: issue.issueLabel,
+    publishDate: issue.publishDate,
+  });
   const [eventDate, setEventDate] = useState("");
   const [eventTitle, setEventTitle] = useState("");
   const [eventError, setEventError] = useState<string | null>(null);
@@ -2025,9 +2348,30 @@ function DataTab({ issue }: { issue: Issue }) {
   const [bError, setBError] = useState<string | null>(null);
 
   useEffect(() => {
+    metaMountedRef.current = true;
+    return () => {
+      metaMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (metaTimerRef.current !== null) {
+      window.clearTimeout(metaTimerRef.current);
+      metaTimerRef.current = null;
+    }
+    setFiscalYear(issue.fiscalYear);
     setIssueLabel(issue.issueLabel);
     setPublishDate(issue.publishDate);
-  }, [issue.id, issue.issueLabel, issue.publishDate]);
+    latestMetaRef.current = {
+      issueId: issue.id,
+      fiscalYear: issue.fiscalYear,
+      issueLabel: issue.issueLabel,
+      publishDate: issue.publishDate,
+    };
+    metaDirtyRef.current = false;
+    setMetaSaveStatus("idle");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [issue.id]);
 
   const events = useQuery({
     queryKey: ["events", issue.id],
@@ -2039,11 +2383,77 @@ function DataTab({ issue }: { issue: Issue }) {
   });
 
   const saveMeta = useMutation({
-    mutationFn: async () =>
-      api.updateIssue({ id: issue.id, issueLabel, publishDate }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["issues"] }),
-    onError: (e) => setMetaError(e instanceof Error ? e.message : "保存できませんでした"),
+    mutationFn: async (snap: typeof latestMetaRef.current) =>
+      api.updateIssue({
+        id: snap.issueId,
+        fiscalYear: snap.fiscalYear,
+        issueLabel: snap.issueLabel,
+        publishDate: snap.publishDate,
+      }),
+    onMutate: () => {
+      if (metaMountedRef.current) setMetaSaveStatus("saving");
+    },
+    onSuccess: (_res, snap) => {
+      queryClient.invalidateQueries({ queryKey: ["issues"] });
+      if (!metaMountedRef.current) return;
+      const cur = latestMetaRef.current;
+      if (
+        cur.issueId === snap.issueId &&
+        cur.fiscalYear === snap.fiscalYear &&
+        cur.issueLabel === snap.issueLabel &&
+        cur.publishDate === snap.publishDate
+      ) {
+        metaDirtyRef.current = false;
+        setMetaSaveStatus("saved");
+      }
+    },
+    onError: (e) => {
+      if (!metaMountedRef.current) return;
+      setMetaSaveStatus("error");
+      setMetaError(e instanceof Error ? e.message : "保存できませんでした");
+    },
   });
+
+  const flushMetaSave = useCallback(() => {
+    if (metaTimerRef.current !== null) {
+      window.clearTimeout(metaTimerRef.current);
+      metaTimerRef.current = null;
+    }
+    if (!metaDirtyRef.current) return;
+    const snap = { ...latestMetaRef.current };
+    metaDirtyRef.current = false;
+    void api
+      .updateIssue({
+        id: snap.issueId,
+        fiscalYear: snap.fiscalYear,
+        issueLabel: snap.issueLabel,
+        publishDate: snap.publishDate,
+      })
+      .then(() => queryClient.invalidateQueries({ queryKey: ["issues"] }))
+      .catch(() => undefined);
+  }, [queryClient]);
+
+  useEffect(() => () => flushMetaSave(), [flushMetaSave]);
+
+  const scheduleMetaSave = (immediate = false) => {
+    if (metaTimerRef.current !== null) {
+      window.clearTimeout(metaTimerRef.current);
+      metaTimerRef.current = null;
+    }
+    metaDirtyRef.current = true;
+    setMetaError(null);
+    if (immediate) {
+      saveMeta.mutate({ ...latestMetaRef.current });
+      return;
+    }
+    setMetaSaveStatus("pending");
+    metaTimerRef.current = window.setTimeout(() => {
+      metaTimerRef.current = null;
+      if (metaDirtyRef.current) {
+        saveMeta.mutate({ ...latestMetaRef.current });
+      }
+    }, 700);
+  };
   const addEvent = useMutation({
     mutationFn: async () =>
       api.addEvent({ issueId: issue.id, date: eventDate, title: eventTitle }),
@@ -2071,12 +2481,33 @@ function DataTab({ issue }: { issue: Issue }) {
         </SectionTitle>
         <div className="flex flex-wrap gap-3">
           <label className="flex flex-col gap-1 text-sm text-[var(--dim)]">
+            年度表示
+            <input
+              {...FIELDS.updateIssue.fiscalYear}
+              aria-label="年度表示"
+              value={fiscalYear}
+              onChange={(e) => {
+                const v = e.target.value;
+                setFiscalYear(v);
+                latestMetaRef.current.fiscalYear = v;
+                scheduleMetaSave();
+              }}
+              placeholder="例：令和8年度"
+              className="w-36 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[var(--text)]"
+            />
+          </label>
+          <label className="flex flex-col gap-1 text-sm text-[var(--dim)]">
             号数
             <input
               {...FIELDS.updateIssue.issueLabel}
               aria-label="号数"
               value={issueLabel}
-              onChange={(e) => setIssueLabel(e.target.value)}
+              onChange={(e) => {
+                const v = e.target.value;
+                setIssueLabel(v);
+                latestMetaRef.current.issueLabel = v;
+                scheduleMetaSave();
+              }}
               placeholder="例：第12号"
               className="w-32 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[var(--text)]"
             />
@@ -2087,24 +2518,27 @@ function DataTab({ issue }: { issue: Issue }) {
               {...FIELDS.updateIssue.publishDate}
               aria-label="発行日"
               value={publishDate}
-              onChange={(e) => setPublishDate(e.target.value)}
+              onChange={(e) => {
+                const v = e.target.value;
+                setPublishDate(v);
+                latestMetaRef.current.publishDate = v;
+                scheduleMetaSave();
+              }}
               placeholder="例：2027年1月5日"
               className="w-44 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[var(--text)]"
             />
           </label>
         </div>
-        <div>
+        <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
             disabled={saveMeta.isPending}
-            onClick={() => {
-              setMetaError(null);
-              saveMeta.mutate();
-            }}
+            onClick={() => scheduleMetaSave(true)}
             className="rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2 text-sm font-bold text-white disabled:opacity-50"
           >
             号の情報を保存
           </button>
+          <SaveStatusBadge status={metaSaveStatus} />
         </div>
         <ErrorNote message={metaError} />
       </section>
@@ -2305,7 +2739,6 @@ function TemplateTab({
   contactText,
   draft,
   onChangeDraft,
-  onRequestLeave,
   onRequestDeleteTemplate,
 }: {
   issue: Issue;
@@ -2314,7 +2747,6 @@ function TemplateTab({
   contactText: string;
   draft: TemplateDraft | null;
   onChangeDraft: (d: TemplateDraft | null) => void;
-  onRequestLeave: (action: () => void) => void;
   onRequestDeleteTemplate: (template: Template) => void;
 }) {
   const queryClient = useQueryClient();
@@ -2331,42 +2763,266 @@ function TemplateTab({
   const [customHeightMm, setCustomHeightMm] = useState(297);
   const [blocks, setBlocks] = useState<Block[]>([]);
   const [dirty, setDirty] = useState(false);
+  const [saveStatus, setSaveStatus] = useState<AutoSaveStatus>("idle");
   const [error, setError] = useState<string | null>(null);
   const [newName, setNewName] = useState("");
   const [newOrientation, setNewOrientation] = useState<Orientation>("portrait");
 
+  const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [overIndex, setOverIndex] = useState<number | null>(null);
+  const blockItemRefs = useRef<Map<string, HTMLLIElement>>(new Map());
+  const dragStateRef = useRef<{ dragIdx: number | null; overIdx: number | null }>({
+    dragIdx: null,
+    overIdx: null,
+  });
+
+  const tplDirtyRef = useRef(false);
+  const tplTimerRef = useRef<number | null>(null);
+  const tplMountedRef = useRef(true);
+  const tplEditSeqRef = useRef(0);
+  const latestTplRef = useRef<{
+    id: number | null;
+    editSeq: number;
+    state: TemplateEditState;
+  }>({
+    id: null,
+    editSeq: 0,
+    state: {
+      name: "",
+      headerTitle: "",
+      theme: "green",
+      orientation: "portrait",
+      pagePreset: "a4-portrait",
+      customWidthMm: 210,
+      customHeightMm: 297,
+      blocks: [],
+    },
+  });
+
   useEffect(() => {
+    tplMountedRef.current = true;
+    return () => {
+      tplMountedRef.current = false;
+    };
+  }, []);
+
+  const invalidateTemplates = useCallback(
+    () => queryClient.invalidateQueries({ queryKey: ["templates"] }),
+    [queryClient],
+  );
+
+  const persistTemplatePayload = useCallback(
+    async (id: number, st: TemplateEditState) => {
+      const trimmedName = st.name.trim();
+      if (!trimmedName) {
+        throw new Error("テンプレート名を入れてください。");
+      }
+      return api.updateTemplate({
+        id,
+        name: trimmedName,
+        headerTitle: st.headerTitle,
+        theme: st.theme,
+        orientation: st.orientation,
+        pagePreset: st.pagePreset,
+        customWidthMm: Math.max(
+          80,
+          Math.min(420, Math.round(st.customWidthMm || 210)),
+        ),
+        customHeightMm: Math.max(
+          80,
+          Math.min(420, Math.round(st.customHeightMm || 297)),
+        ),
+        blocks: st.blocks,
+      });
+    },
+    [],
+  );
+
+  const save = useMutation({
+    mutationFn: async (snap: {
+      id: number;
+      editSeq: number;
+      state: TemplateEditState;
+    }) => persistTemplatePayload(snap.id, snap.state),
+    onMutate: () => {
+      if (tplMountedRef.current) setSaveStatus("saving");
+    },
+    onSuccess: (_res, snap) => {
+      invalidateTemplates();
+      const stillCurrent =
+        latestTplRef.current.id === snap.id &&
+        latestTplRef.current.editSeq === snap.editSeq;
+      if (stillCurrent) {
+        tplDirtyRef.current = false;
+        onChangeDraft(null);
+      }
+      if (!tplMountedRef.current) return;
+      if (stillCurrent) {
+        setDirty(false);
+        setSaveStatus("saved");
+      }
+    },
+    onError: (e) => {
+      if (!tplMountedRef.current) return;
+      setSaveStatus("error");
+      setError(e instanceof Error ? e.message : "保存できませんでした");
+    },
+  });
+
+  const flushTemplateSave = useCallback(() => {
+    if (tplTimerRef.current !== null) {
+      window.clearTimeout(tplTimerRef.current);
+      tplTimerRef.current = null;
+    }
+    const cur = latestTplRef.current;
+    if (!tplDirtyRef.current || cur.id === null || !cur.state.name.trim()) {
+      return;
+    }
+    const snap = {
+      id: cur.id,
+      editSeq: cur.editSeq,
+      state: { ...cur.state },
+    };
+    tplDirtyRef.current = false;
+    void persistTemplatePayload(snap.id, snap.state)
+      .then(() => {
+        if (
+          latestTplRef.current.id === snap.id &&
+          latestTplRef.current.editSeq === snap.editSeq
+        ) {
+          onChangeDraft(null);
+        }
+        invalidateTemplates();
+      })
+      .catch(() => {
+        if (tplMountedRef.current) {
+          setSaveStatus("error");
+        }
+      });
+  }, [invalidateTemplates, onChangeDraft, persistTemplatePayload]);
+
+  useEffect(() => () => flushTemplateSave(), [flushTemplateSave]);
+
+  useEffect(() => {
+    if (tplTimerRef.current !== null) {
+      window.clearTimeout(tplTimerRef.current);
+      tplTimerRef.current = null;
+    }
     if (selected) {
       if (draft && draft.templateId === selected.id) {
-        setName(draft.name);
-        setHeaderTitle(draft.headerTitle);
-        setTheme(draft.theme);
-        setOrientation(draft.orientation);
-        setPagePreset(draft.pagePreset);
-        setCustomWidthMm(draft.customWidthMm);
-        setCustomHeightMm(draft.customHeightMm);
-        setBlocks(draft.blocks);
+        const st: TemplateEditState = {
+          name: draft.name,
+          headerTitle: draft.headerTitle,
+          theme: draft.theme,
+          orientation: draft.orientation,
+          pagePreset: draft.pagePreset,
+          customWidthMm: draft.customWidthMm,
+          customHeightMm: draft.customHeightMm,
+          blocks: draft.blocks,
+        };
+        setName(st.name);
+        setHeaderTitle(st.headerTitle);
+        setTheme(st.theme);
+        setOrientation(st.orientation);
+        setPagePreset(st.pagePreset);
+        setCustomWidthMm(st.customWidthMm);
+        setCustomHeightMm(st.customHeightMm);
+        setBlocks(st.blocks);
         setDirty(true);
+        tplDirtyRef.current = true;
+        tplEditSeqRef.current += 1;
+        latestTplRef.current = {
+          id: selected.id,
+          editSeq: tplEditSeqRef.current,
+          state: st,
+        };
+        setSaveStatus("pending");
+        tplTimerRef.current = window.setTimeout(() => {
+          tplTimerRef.current = null;
+          const cur = latestTplRef.current;
+          if (tplDirtyRef.current && cur.id !== null && cur.state.name.trim()) {
+            save.mutate({
+              id: cur.id,
+              editSeq: cur.editSeq,
+              state: { ...cur.state },
+            });
+          }
+        }, 700);
       } else {
-        setName(selected.name);
-        setHeaderTitle(selected.headerTitle ?? "");
-        setTheme(
-          (THEMES[selected.theme] ? selected.theme : "green") as typeof theme,
-        );
-        setOrientation((selected.orientation as Orientation) ?? "portrait");
-        setPagePreset((selected.pagePreset as PagePreset) ?? "a4-portrait");
-        setCustomWidthMm(selected.customWidthMm ?? 210);
-        setCustomHeightMm(selected.customHeightMm ?? 297);
-        setBlocks(selected.blocks);
+        const st: TemplateEditState = {
+          name: selected.name,
+          headerTitle: selected.headerTitle ?? "",
+          theme: (THEMES[selected.theme]
+            ? selected.theme
+            : "green") as typeof theme,
+          orientation: (selected.orientation as Orientation) ?? "portrait",
+          pagePreset: (selected.pagePreset as PagePreset) ?? "a4-portrait",
+          customWidthMm: selected.customWidthMm ?? 210,
+          customHeightMm: selected.customHeightMm ?? 297,
+          blocks: selected.blocks,
+        };
+        setName(st.name);
+        setHeaderTitle(st.headerTitle);
+        setTheme(st.theme);
+        setOrientation(st.orientation);
+        setPagePreset(st.pagePreset);
+        setCustomWidthMm(st.customWidthMm);
+        setCustomHeightMm(st.customHeightMm);
+        setBlocks(st.blocks);
         setDirty(false);
+        tplDirtyRef.current = false;
+        tplEditSeqRef.current += 1;
+        latestTplRef.current = {
+          id: selected.id,
+          editSeq: tplEditSeqRef.current,
+          state: st,
+        };
+        setSaveStatus("idle");
       }
     } else {
       setDirty(false);
+      tplDirtyRef.current = false;
+      latestTplRef.current.id = null;
+      setSaveStatus("idle");
     }
+    setDragIndex(null);
+    setOverIndex(null);
+    dragStateRef.current = { dragIdx: null, overIdx: null };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected?.id]);
 
-  const applyEdit = (patch: Partial<TemplateEditState>) => {
+  const scheduleTemplateSave = (immediate = false) => {
+    if (tplTimerRef.current !== null) {
+      window.clearTimeout(tplTimerRef.current);
+      tplTimerRef.current = null;
+    }
+    const cur = latestTplRef.current;
+    if (cur.id === null) return;
+    if (!cur.state.name.trim()) {
+      setError("テンプレート名を入れてください（空のままでは保存されません）。");
+      setSaveStatus("pending");
+      return;
+    }
+    setError(null);
+    if (immediate) {
+      save.mutate({ id: cur.id, editSeq: cur.editSeq, state: { ...cur.state } });
+      return;
+    }
+    setSaveStatus("pending");
+    tplTimerRef.current = window.setTimeout(() => {
+      tplTimerRef.current = null;
+      const latest = latestTplRef.current;
+      if (tplDirtyRef.current && latest.id !== null && latest.state.name.trim()) {
+        save.mutate({
+          id: latest.id,
+          editSeq: latest.editSeq,
+          state: { ...latest.state },
+        });
+      }
+    }, 700);
+  };
+
+  const applyEdit = (patch: Partial<TemplateEditState>, immediateSave = false) => {
     const next: TemplateEditState = {
       name: patch.name ?? name,
       headerTitle: patch.headerTitle ?? headerTitle,
@@ -2386,36 +3042,18 @@ function TemplateTab({
     setCustomHeightMm(next.customHeightMm);
     setBlocks(next.blocks);
     setDirty(true);
+    tplDirtyRef.current = true;
+    tplEditSeqRef.current += 1;
     if (selected) {
+      latestTplRef.current = {
+        id: selected.id,
+        editSeq: tplEditSeqRef.current,
+        state: next,
+      };
       onChangeDraft({ templateId: selected.id, ...next });
+      scheduleTemplateSave(immediateSave);
     }
   };
-
-  const invalidateTemplates = () =>
-    queryClient.invalidateQueries({ queryKey: ["templates"] });
-
-  const save = useMutation({
-    mutationFn: async () => {
-      if (!selected) throw new Error("テンプレートがありません");
-      return api.updateTemplate({
-        id: selected.id,
-        name,
-        headerTitle,
-        theme,
-        orientation,
-        pagePreset,
-        customWidthMm: Math.max(80, Math.min(420, Math.round(customWidthMm || 210))),
-        customHeightMm: Math.max(80, Math.min(420, Math.round(customHeightMm || 297))),
-        blocks,
-      });
-    },
-    onSuccess: () => {
-      setDirty(false);
-      onChangeDraft(null);
-      invalidateTemplates();
-    },
-    onError: (e) => setError(e instanceof Error ? e.message : "保存できませんでした"),
-  });
   const create = useMutation({
     mutationFn: async () =>
       api.createTemplate({
@@ -2508,10 +3146,9 @@ function TemplateTab({
                     aria-pressed={isSelected}
                     onClick={() => {
                       if (isSelected) return;
-                      onRequestLeave(() => {
-                        onChangeDraft(null);
-                        setSelectedId(t.id);
-                      });
+                      flushTemplateSave();
+                      onChangeDraft(null);
+                      setSelectedId(t.id);
                     }}
                     className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
                   >
@@ -2556,10 +3193,9 @@ function TemplateTab({
               return;
             }
             setError(null);
-            onRequestLeave(() => {
-              onChangeDraft(null);
-              create.mutate();
-            });
+            flushTemplateSave();
+            onChangeDraft(null);
+            create.mutate();
           }}
         >
           <label className="flex flex-col gap-1 text-sm text-[var(--dim)]">
@@ -2766,21 +3402,121 @@ function TemplateTab({
           <section className="flex flex-col gap-3">
             <SectionTitle>ブロックの並び</SectionTitle>
             <p className="text-sm text-[var(--dim)]">
-              各ブロックの幅を「半幅」にすると、隣の半幅ブロックと横並びになります（横向きでは広い画面を活かして2列配置になります）。変更すると保存前でも「完成形」プレビューへ即時反映されます。
+              左側のハンドル（⋮⋮）をドラッグ（スマホは指で押さえて移動）するか「↑↓」ボタンで並び替えられます。各ブロックを「半幅」にすると、隣の半幅ブロックと横並びになり、変更内容は自動で保存されます。
             </p>
-            <ul className="grid grid-cols-1 gap-2 md:grid-cols-2">
-              {blocks.map((b, i) => (
-                <li
-                  key={b.key}
-                  className={`flex flex-wrap items-center gap-2 rounded-[var(--radius)] border bg-[var(--surface)] p-3 ${
-                    b.width === "half"
-                      ? "border-dashed border-[var(--accent)]"
-                      : "border-[var(--border)] md:col-span-2"
-                  }`}
-                >
-                  <span className="text-sm font-bold text-[var(--text)]">
-                    {BLOCK_LABELS[b.type]}
-                  </span>
+            {(() => {
+              const displayedBlocks =
+                dragIndex !== null && overIndex !== null
+                  ? reorderList(blocks, dragIndex, overIndex)
+                  : blocks;
+
+              const findTargetBlockIndex = (
+                clientX: number,
+                clientY: number,
+              ): number | null => {
+                let hitIndex: number | null = null;
+                let closestIndex: number | null = null;
+                let closestDist = Number.POSITIVE_INFINITY;
+                displayedBlocks.forEach((blk, idx) => {
+                  const el = blockItemRefs.current.get(blk.key);
+                  if (!el) return;
+                  const rect = el.getBoundingClientRect();
+                  if (
+                    clientX >= rect.left &&
+                    clientX <= rect.right &&
+                    clientY >= rect.top &&
+                    clientY <= rect.bottom
+                  ) {
+                    hitIndex = idx;
+                  }
+                  const cx = rect.left + rect.width / 2;
+                  const cy = rect.top + rect.height / 2;
+                  const dist = Math.hypot(clientX - cx, clientY - cy);
+                  if (dist < closestDist) {
+                    closestDist = dist;
+                    closestIndex = idx;
+                  }
+                });
+                return hitIndex ?? closestIndex;
+              };
+
+              const finishDrag = () => {
+                const { dragIdx, overIdx } = dragStateRef.current;
+                dragStateRef.current = { dragIdx: null, overIdx: null };
+                setDragIndex(null);
+                setOverIndex(null);
+                if (
+                  dragIdx !== null &&
+                  overIdx !== null &&
+                  dragIdx !== overIdx
+                ) {
+                  applyEdit({ blocks: reorderList(blocks, dragIdx, overIdx) });
+                }
+              };
+
+              return (
+                <ul className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                  {displayedBlocks.map((b, i) => {
+                    const isDragged =
+                      dragIndex !== null && overIndex === i;
+                    return (
+                      <li
+                        key={b.key}
+                        ref={(el) => {
+                          if (el) blockItemRefs.current.set(b.key, el);
+                          else blockItemRefs.current.delete(b.key);
+                        }}
+                        className={`flex flex-wrap items-center gap-2 rounded-[var(--radius)] border bg-[var(--surface)] p-3 transition ${
+                          isDragged
+                            ? "border-[var(--accent)] bg-[var(--accent-soft)] shadow-lg ring-2 ring-[var(--accent)]/30"
+                            : b.width === "half"
+                              ? "border-dashed border-[var(--accent)]"
+                              : "border-[var(--border)] md:col-span-2"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          aria-label={`${BLOCK_LABELS[b.type]}をドラッグして並び替え`}
+                          style={{ touchAction: "none" }}
+                          onPointerDown={(e) => {
+                            if (e.button !== 0 && e.pointerType === "mouse") return;
+                            e.preventDefault();
+                            try {
+                              e.currentTarget.setPointerCapture(e.pointerId);
+                            } catch {
+                              // Ignore if capture is unsupported
+                            }
+                            dragStateRef.current = { dragIdx: i, overIdx: i };
+                            setDragIndex(i);
+                            setOverIndex(i);
+                          }}
+                          onPointerMove={(e) => {
+                            if (dragStateRef.current.dragIdx === null) return;
+                            const nextIdx = findTargetBlockIndex(
+                              e.clientX,
+                              e.clientY,
+                            );
+                            if (
+                              nextIdx !== null &&
+                              nextIdx !== dragStateRef.current.overIdx
+                            ) {
+                              dragStateRef.current = {
+                                dragIdx: nextIdx,
+                                overIdx: nextIdx,
+                              };
+                              setDragIndex(nextIdx);
+                              setOverIndex(nextIdx);
+                            }
+                          }}
+                          onPointerUp={finishDrag}
+                          onPointerCancel={finishDrag}
+                          className="inline-flex shrink-0 cursor-grab items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-1.5 py-2 text-[var(--dim)] active:cursor-grabbing"
+                        >
+                          <GripVertical size={17} />
+                        </button>
+                        <span className="text-sm font-bold text-[var(--text)]">
+                          {BLOCK_LABELS[b.type]}
+                        </span>
                   {(b.type === "events" || b.type === "birthdays") && (
                     <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-xs font-bold text-[var(--accent)]">
                       固定データ・自動で埋まる
@@ -2910,8 +3646,11 @@ function TemplateTab({
                     </div>
                   )}
                 </li>
-              ))}
-            </ul>
+                    );
+                  })}
+                </ul>
+              );
+            })()}
             <div className="flex flex-wrap gap-2">
               {(Object.keys(BLOCK_LABELS) as Block["type"][]).map((type) => (
                 <button
@@ -2926,23 +3665,16 @@ function TemplateTab({
             </div>
           </section>
 
-          <section className="flex flex-wrap items-center gap-2">
+          <section className="flex flex-wrap items-center gap-3">
             <button
               type="button"
-              disabled={save.isPending || !dirty}
-              onClick={() => {
-                setError(null);
-                save.mutate();
-              }}
+              disabled={save.isPending || (!dirty && saveStatus !== "error")}
+              onClick={() => scheduleTemplateSave(true)}
               className="rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2 text-sm font-bold text-white disabled:opacity-50"
             >
-              テンプレートを保存
+              今すぐ保存
             </button>
-            {dirty && (
-              <span className="text-sm font-bold text-[var(--warn)]">
-                未保存の変更があります（「完成形」タブで即時プレビュー中）
-              </span>
-            )}
+            <SaveStatusBadge status={saveStatus} />
             <button
               type="button"
               disabled={applyToIssue.isPending || issue.templateId === selected.id}
@@ -2972,6 +3704,21 @@ function TemplateTab({
 }
 
 /* ---------------- Newsletter preview ---------------- */
+
+function newsletterTitleClass(title: string, cssWidth: number): string {
+  const len = title.trim().length;
+  if (cssWidth <= 460) {
+    if (len <= 11) return "whitespace-nowrap text-[18px]";
+    if (len <= 15) return "whitespace-nowrap text-[16px]";
+    if (len <= 18) return "whitespace-nowrap text-[14px]";
+    return "[text-wrap:balance] break-normal text-[14px]";
+  }
+  const landscape = cssWidth >= 760;
+  if (len <= 12) return "whitespace-nowrap text-xl sm:text-2xl";
+  if (len <= (landscape ? 24 : 18)) return "whitespace-nowrap text-[17px] sm:text-xl";
+  if (len <= (landscape ? 30 : 22)) return "whitespace-nowrap text-[15px] sm:text-lg";
+  return "[text-wrap:balance] break-normal text-[15px] sm:text-lg";
+}
 
 function splitParagraphs(text: string): string[] {
   return text
@@ -3030,14 +3777,19 @@ function NewsletterSheet({
 
   const renderBlock = (b: Block, inHalfRow = false) => {
           if (b.type === "header") {
+            const fiscalAndLabel = [issue.fiscalYear, issue.issueLabel]
+              .filter(Boolean)
+              .join(" ");
             return (
               <header
                 key={b.key}
                 className="flex items-start justify-between gap-3 border-b-4 pb-3"
                 style={{ borderColor: theme.main }}
               >
-                <div>
-                  <p className="font-display text-xl font-black leading-tight sm:text-2xl">
+                <div className="min-w-0 flex-1">
+                  <p
+                    className={`font-display font-black leading-tight ${newsletterTitleClass(headerTitle, spec.cssWidth)}`}
+                  >
                     {headerTitle}
                   </p>
                   <p
@@ -3048,11 +3800,12 @@ function NewsletterSheet({
                   </p>
                 </div>
                 <div className="shrink-0 text-right text-xs leading-relaxed text-[#6f6a5e]">
-                  <p>
-                    {reiwaFiscalYear(issue.year, issue.month)}
-                    {issue.issueLabel ? ` ${issue.issueLabel}` : ""}
-                  </p>
-                  {issue.publishDate && <p>発行日：{issue.publishDate}</p>}
+                  {fiscalAndLabel && (
+                    <p className="whitespace-nowrap">{fiscalAndLabel}</p>
+                  )}
+                  {issue.publishDate && (
+                    <p className="whitespace-nowrap">発行日：{issue.publishDate}</p>
+                  )}
                 </div>
               </header>
             );
@@ -3094,6 +3847,8 @@ function NewsletterSheet({
                         <img
                           src={p.url}
                           alt={p.caption || "活動の写真"}
+                          loading={exactSize ? undefined : "lazy"}
+                          decoding="async"
                           className="aspect-[4/3] w-full rounded object-cover"
                         />
                         {p.caption && (
@@ -3337,6 +4092,7 @@ function PreviewTab({
   onGoTemplate: () => void;
 }) {
   const [exporting, setExporting] = useState<"pdf" | "png" | null>(null);
+  const [exportPhotos, setExportPhotos] = useState<Photo[] | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const exportRef = useRef<HTMLDivElement>(null);
   const savedTemplate =
@@ -3369,12 +4125,23 @@ function PreviewTab({
     queryFn: () => api.listBirthdays({}),
   });
 
+  const photosRef = useRef<Photo[]>([]);
+  photosRef.current = photos.data?.photos ?? [];
+
   useEffect(() => {
     if (!exporting) return;
     let cancelled = false;
     const run = async () => {
       try {
-        await new Promise<void>((r) => requestAnimationFrame(() => r()));
+        const resolved = usePhotos
+          ? await api.resolvePhotosForExport(photosRef.current)
+          : [];
+        if (cancelled) return;
+        setExportPhotos(resolved);
+        await new Promise<void>((r) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => r())),
+        );
+        if (cancelled) return;
         const el = exportRef.current;
         if (!el) throw new Error("書き出し用のプレビューを生成できませんでした");
         await waitForImages(el);
@@ -3393,34 +4160,20 @@ function PreviewTab({
           );
         }
       } finally {
-        if (!cancelled) setExporting(null);
+        if (!cancelled) {
+          setExporting(null);
+          setExportPhotos(null);
+        }
       }
     };
     void run();
     return () => {
       cancelled = true;
     };
-  }, [exporting, issue.year, issue.month, spec]);
+  }, [exporting, issue.year, issue.month, spec, usePhotos]);
 
   return (
     <div className="flex flex-col gap-4">
-      {templateDraft && (
-        <div
-          role="status"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius)] border border-[var(--warn)] bg-[var(--surface-alt)] px-3 py-2.5"
-        >
-          <p className="text-sm font-bold text-[var(--warn)]">
-            編集中のテンプレート（未保存）「{templateDraft.name || "名前なし"}」をプレビューしています。
-          </p>
-          <button
-            type="button"
-            onClick={onGoTemplate}
-            className="rounded-full bg-[var(--accent)] px-3 py-1.5 text-xs font-bold text-white"
-          >
-            テンプレートへ戻って保存
-          </button>
-        </div>
-      )}
       <div className="flex flex-wrap items-center gap-2">
         <span className="rounded-full bg-[var(--surface-alt)] px-3 py-1.5 text-xs font-bold text-[var(--text)]">
           向き：{spec.orientation === "landscape" ? "横" : "縦"} ・ {spec.label}
@@ -3503,7 +4256,7 @@ function PreviewTab({
               facilityName={facilityName}
               contactText={contactText}
               usePhotos={usePhotos}
-              photos={photos.data?.photos ?? []}
+              photos={exportPhotos ?? photos.data?.photos ?? []}
               events={events.data?.events ?? []}
               birthdays={birthdays.data?.birthdays ?? []}
               exactSize={{ width: spec.cssWidth, height: spec.cssHeight }}
@@ -3763,7 +4516,6 @@ export function App({
   const [searchFocused, setSearchFocused] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
   const [templateDraft, setTemplateDraft] = useState<TemplateDraft | null>(null);
-  const [pendingNav, setPendingNav] = useState<(() => void) | null>(null);
 
   const settings = useQuery({ queryKey: ["settings"], queryFn: () => api.getSettings({}) });
   const issues = useQuery({ queryKey: ["issues"], queryFn: () => api.listIssues({}) });
@@ -3787,14 +4539,6 @@ export function App({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchQuery, issueList, templateList, searchMemos.map((x) => x.dataUpdatedAt).join(",")]);
   const showSearchDropdown = searchFocused && searchQuery.trim().length > 0;
-
-  const guardNav = (action: () => void, allowKeepDraft = false) => {
-    if (templateDraft !== null && !allowKeepDraft) {
-      setPendingNav(() => action);
-      return;
-    }
-    action();
-  };
 
   const requestDeleteIssue = (iss: Issue) => {
     setDeleteError(null);
@@ -3834,25 +4578,18 @@ export function App({
     onError: (e) => setDeleteError(e instanceof Error ? e.message : "削除できませんでした"),
   });
 
-  const openIssue = (id: number, targetTab: TabKey = "materials") =>
-    guardNav(() => {
-      setSelectedIssueId(id);
-      setTab(targetTab);
-      setPage("workspace");
-      setSearchFocused(false);
-    });
+  const openIssue = (id: number, targetTab: TabKey = "materials") => {
+    setSelectedIssueId(id);
+    setTab(targetTab);
+    setPage("workspace");
+    setSearchFocused(false);
+  };
   const goWorkspace = (targetTab: TabKey) => {
     if (currentIssue) {
-      const allowKeep =
-        page === "workspace" &&
-        ((tab === "template" && targetTab === "preview") ||
-          (tab === "preview" && targetTab === "template"));
-      guardNav(() => {
-        setTab(targetTab);
-        setPage("workspace");
-      }, allowKeep);
+      setTab(targetTab);
+      setPage("workspace");
     } else {
-      guardNav(() => setShowCreate(true));
+      setShowCreate(true);
     }
   };
   const handleQuick = (a: QuickAction) => { if (a === "new-issue") setShowCreate(true); else if (a === "materials") goWorkspace("materials"); else if (a === "template") goWorkspace("template"); else goWorkspace("draft"); };
@@ -3861,21 +4598,21 @@ export function App({
   const loadError = settings.error ?? issues.error ?? templates.error;
 
   const sidebarItems: { key: string; label: string; icon: typeof Home; active: boolean; onClick: () => void }[] = [
-    { key: "home", label: "ホーム", icon: Home, active: page === "home", onClick: () => guardNav(() => setPage("home")) },
-    { key: "issues", label: "号の一覧", icon: LayoutGrid, active: false, onClick: () => guardNav(() => { setPage("home"); setTimeout(() => document.getElementById("recent-issues")?.scrollIntoView({ behavior: "smooth" }), 50); }) },
+    { key: "home", label: "ホーム", icon: Home, active: page === "home", onClick: () => setPage("home") },
+    { key: "issues", label: "号の一覧", icon: LayoutGrid, active: false, onClick: () => { setPage("home"); setTimeout(() => document.getElementById("recent-issues")?.scrollIntoView({ behavior: "smooth" }), 50); } },
     { key: "materials", label: "素材", icon: NotebookPen, active: page === "workspace" && tab === "materials", onClick: () => goWorkspace("materials") },
     { key: "template", label: "テンプレート", icon: LayoutTemplate, active: page === "workspace" && tab === "template", onClick: () => goWorkspace("template") },
     { key: "data", label: "固定データ", icon: CalendarDays, active: page === "workspace" && tab === "data", onClick: () => goWorkspace("data") },
-    { key: "settings", label: "設定", icon: Settings, active: page === "settings", onClick: () => guardNav(() => setPage("settings")) },
+    { key: "settings", label: "設定", icon: Settings, active: page === "settings", onClick: () => setPage("settings") },
   ];
 
   const bottomItems: { key: string; label: string; icon: typeof Home; active: boolean; onClick: () => void }[] = [
-    { key: "home", label: "ホーム", icon: Home, active: page === "home", onClick: () => guardNav(() => setPage("home")) },
+    { key: "home", label: "ホーム", icon: Home, active: page === "home", onClick: () => setPage("home") },
     { key: "materials", label: "素材", icon: NotebookPen, active: page === "workspace" && tab === "materials", onClick: () => goWorkspace("materials") },
     { key: "draft", label: "本文", icon: FileText, active: page === "workspace" && tab === "draft", onClick: () => goWorkspace("draft") },
     { key: "template", label: "テンプレ", icon: LayoutTemplate, active: page === "workspace" && tab === "template", onClick: () => goWorkspace("template") },
     { key: "preview", label: "完成形", icon: Eye, active: page === "workspace" && tab === "preview", onClick: () => goWorkspace("preview") },
-    { key: "settings", label: "設定", icon: Settings, active: page === "settings", onClick: () => guardNav(() => setPage("settings")) },
+    { key: "settings", label: "設定", icon: Settings, active: page === "settings", onClick: () => setPage("settings") },
   ];
 
   return (
@@ -3884,7 +4621,7 @@ export function App({
       {/* Top bar */}
       <header className="sticky top-0 z-40 border-b border-[var(--border)] bg-[var(--surface)]/95 backdrop-blur">
         <div className="mx-auto flex max-w-[1400px] items-center gap-2 px-3 py-2.5 sm:gap-3 sm:px-5">
-          <button type="button" onClick={() => guardNav(() => setPage("home"))} className="flex shrink-0 items-center gap-2" aria-label="ホームへ戻る">
+          <button type="button" onClick={() => setPage("home")} className="flex shrink-0 items-center gap-2" aria-label="ホームへ戻る">
             <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent)] text-white shadow-sm"><Newspaper size={19} /></span>
             <span className="hidden text-left leading-none min-[420px]:block"><span className="font-display block text-[15px] font-black text-[var(--accent-strong)]">おたより工房</span><span className="mt-0.5 block text-[10px] font-bold tracking-wide text-[var(--dim)]">NEWSLETTER STUDIO</span></span>
           </button>
@@ -3898,13 +4635,13 @@ export function App({
                   {searchHits.issues.length>0 && (<div><p className="px-2 text-xs font-bold text-[var(--dim)]">号</p>{searchHits.issues.map((i)=>(<button key={i.id} type="button" onClick={() => { openIssue(i.id, "materials"); setSearchQuery(""); }} className="mt-1 flex w-full items-center gap-2 rounded-xl px-2 py-2 text-left text-sm hover:bg-[var(--surface-alt)]"><CalendarDays size={15} className="text-[var(--accent)]"/><span className="font-bold">{i.year}年{i.month}月号</span><span className="truncate text-[var(--dim)]">{i.issueLabel}</span></button>))}</div>)}
                   {searchHits.memos.length>0 && (<div><p className="px-2 text-xs font-bold text-[var(--dim)]">素材メモ</p>{searchHits.memos.slice(0,6).map(({issue,memo})=>(<button key={memo.id} type="button" onClick={() => { openIssue(issue.id, "materials"); setSearchQuery(""); }} className="mt-1 flex w-full items-center gap-2 rounded-xl px-2 py-2 text-left text-sm hover:bg-[var(--surface-alt)]"><NotebookPen size={15} className="shrink-0 text-[var(--accent)]"/><span className="shrink-0 font-bold">{issue.month}月号</span><span className="min-w-0 truncate">{memo.text}</span></button>))}</div>)}
                   {searchHits.templates.length>0 && (<div><p className="px-2 text-xs font-bold text-[var(--dim)]">テンプレート</p>{searchHits.templates.map((t)=>(<button key={t.id} type="button" onClick={() => { if(currentIssue) openIssue(currentIssue.id, "template"); setSearchQuery(""); }} className="mt-1 flex w-full items-center gap-2 rounded-xl px-2 py-2 text-left text-sm hover:bg-[var(--surface-alt)]"><LayoutTemplate size={15} className="text-[var(--accent)]"/><span className="font-bold">{t.name}</span></button>))}</div>)}
-                  <button type="button" onClick={() => guardNav(() => { setPage("home"); setSearchFocused(false); })} className="rounded-xl bg-[var(--surface-alt)] px-3 py-2 text-center text-xs font-bold">ホームで絞り込み結果をすべて見る</button>
+                  <button type="button" onClick={() => { setPage("home"); setSearchFocused(false); }} className="rounded-xl bg-[var(--surface-alt)] px-3 py-2 text-center text-xs font-bold">ホームで絞り込み結果をすべて見る</button>
                 </div>)}
               </div>
             )}
           </div>
           {page !== "settings" && (
-            <button type="button" onClick={() => guardNav(() => setShowCreate(true))} className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--apricot)] px-3 py-2.5 text-sm font-bold text-[var(--text)] shadow-[0_4px_12px_rgba(246,177,122,0.45)] sm:px-5"><Plus size={17} /><span className="hidden sm:inline">新しい号を作る</span><span className="sm:hidden">新規</span></button>
+            <button type="button" onClick={() => setShowCreate(true)} className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--apricot)] px-3 py-2.5 text-sm font-bold text-[var(--text)] shadow-[0_4px_12px_rgba(246,177,122,0.45)] sm:px-5"><Plus size={17} /><span className="hidden sm:inline">新しい号を作る</span><span className="sm:hidden">新規</span></button>
           )}
         </div>
       </header>
@@ -3929,7 +4666,7 @@ export function App({
               )}
               <button
                 type="button"
-                onClick={() => guardNav(() => void onLogout())}
+                onClick={() => void onLogout()}
                 className="mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 text-xs font-bold text-[var(--text)] transition hover:border-[var(--danger-border)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
               >
                 <LogOut size={14} /> ログアウト
@@ -3952,17 +4689,17 @@ export function App({
           ) : currentIssue ? (
             <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
               <div className="flex flex-wrap items-center gap-2">
-                <button type="button" onClick={() => guardNav(() => setPage("home"))} className="inline-flex items-center gap-1 rounded-full bg-[var(--surface)] px-3 py-2 text-sm font-bold ring-1 ring-[var(--border)]"><ArrowLeft size={15}/> ホーム</button>
-                <label className="flex min-w-0 items-center gap-2 text-sm text-[var(--dim)]"><CalendarDays size={16} className="shrink-0"/><span className="sr-only">号を選ぶ</span><select aria-label="号を選ぶ" value={currentIssue.id} onChange={(e)=>{ const nextId = Number(e.target.value); guardNav(() => setSelectedIssueId(nextId)); }} className="min-w-0 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm font-bold text-[var(--text)]">{issueList.map((i)=>(<option key={i.id} value={i.id}>{formatIssueName(i)}</option>))}</select></label>
+                <button type="button" onClick={() => setPage("home")} className="inline-flex items-center gap-1 rounded-full bg-[var(--surface)] px-3 py-2 text-sm font-bold ring-1 ring-[var(--border)]"><ArrowLeft size={15}/> ホーム</button>
+                <label className="flex min-w-0 items-center gap-2 text-sm text-[var(--dim)]"><CalendarDays size={16} className="shrink-0"/><span className="sr-only">号を選ぶ</span><select aria-label="号を選ぶ" value={currentIssue.id} onChange={(e)=>setSelectedIssueId(Number(e.target.value))} className="min-w-0 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm font-bold text-[var(--text)]">{issueList.map((i)=>(<option key={i.id} value={i.id}>{formatIssueName(i)}</option>))}</select></label>
                 <button type="button" onClick={() => requestDeleteIssue(currentIssue)} className="ml-auto inline-flex items-center gap-1.5 rounded-full border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3.5 py-2 text-sm font-bold text-[var(--danger)] transition hover:bg-[var(--danger)] hover:text-white"><Trash2 size={15} /> この号を削除</button>
               </div>
               <nav aria-label="画面の切り替え" className="flex gap-1 overflow-x-auto rounded-full border border-[var(--border)] bg-[var(--surface)] p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-                {TABS.map((t)=>{const Icon=t.icon; const active=tab===t.key; const allowKeep=(tab==="template"&&t.key==="preview")||(tab==="preview"&&t.key==="template"); return (<button key={t.key} type="button" aria-pressed={active} onClick={()=>guardNav(()=>setTab(t.key), allowKeep)} className={`flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-full px-2 py-2 text-[13px] font-bold sm:px-3 sm:text-sm ${active?"bg-[var(--accent)] text-white":"text-[var(--dim)]"}`}><Icon size={15} className="hidden sm:block"/>{t.label}</button>);})}
+                {TABS.map((t)=>{const Icon=t.icon; const active=tab===t.key; return (<button key={t.key} type="button" aria-pressed={active} onClick={()=>setTab(t.key)} className={`flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-full px-2 py-2 text-[13px] font-bold sm:px-3 sm:text-sm ${active?"bg-[var(--accent)] text-white":"text-[var(--dim)]"}`}><Icon size={15} className="hidden sm:block"/>{t.label}</button>);})}
               </nav>
               {tab==="materials" && (<MaterialsTab issue={currentIssue} usePhotos={settings.data?.usePhotos ?? true} />)}
               {tab==="draft" && <DraftTab key={currentIssue.id} issue={currentIssue} templates={templateList} usePhotos={settings.data?.usePhotos ?? true} onGoMaterials={() => setTab("materials")} />}
               {tab==="data" && (<DataTab issue={currentIssue} />)}
-              {tab==="template" && (<TemplateTab issue={currentIssue} issues={issueList} templates={templateList} contactText={settings.data?.contactText ?? ""} draft={templateDraft} onChangeDraft={setTemplateDraft} onRequestLeave={(fn) => guardNav(fn)} onRequestDeleteTemplate={requestDeleteTemplate} />)}
+              {tab==="template" && (<TemplateTab issue={currentIssue} issues={issueList} templates={templateList} contactText={settings.data?.contactText ?? ""} draft={templateDraft} onChangeDraft={setTemplateDraft} onRequestDeleteTemplate={requestDeleteTemplate} />)}
               {tab==="preview" && (<PreviewTab issue={currentIssue} templates={templateList} templateDraft={templateDraft} facilityName={settings.data?.facilityName ?? ""} contactText={settings.data?.contactText ?? ""} usePhotos={settings.data?.usePhotos ?? true} onGoTemplate={() => setTab("template")} />)}
             </div>
           ) : (
@@ -3977,39 +4714,6 @@ export function App({
           {bottomItems.map((it)=>{const Icon=it.icon; return (<button key={it.key} type="button" aria-pressed={it.active} onClick={it.onClick} className={`flex flex-col items-center gap-0.5 px-1 py-2 text-[11px] font-bold ${it.active?"text-[var(--accent)]":"text-[var(--dim)]"}`}><Icon size={20}/><span className="leading-none">{it.label}</span></button>);})}
         </div>
       </nav>
-
-      {/* Unsaved template confirmation modal */}
-      {pendingNav && (
-        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 p-3 sm:items-center" role="dialog" aria-modal="true" aria-label="未保存のテンプレート変更があります">
-          <div className="w-full max-w-md rounded-[24px] bg-[var(--surface)] p-5 shadow-2xl">
-            <h2 className="font-display text-lg font-black text-[var(--accent-strong)]">未保存のテンプレート変更があります</h2>
-            <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
-              このまま移動すると、保存していないテンプレートの変更は破棄されます。移動しますか？
-            </p>
-            <div className="mt-4 flex flex-wrap justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setPendingNav(null)}
-                className="rounded-full border border-[var(--border)] px-4 py-2 text-sm font-bold text-[var(--text)]"
-              >
-                編集を続ける
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const fn = pendingNav;
-                  setTemplateDraft(null);
-                  setPendingNav(null);
-                  fn();
-                }}
-                className="rounded-full bg-[var(--warn)] px-4 py-2 text-sm font-bold text-white"
-              >
-                変更を破棄して移動する
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Delete issue confirmation dialog */}
       {deleteIssueTarget && (

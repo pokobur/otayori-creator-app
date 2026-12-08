@@ -1,5 +1,7 @@
 import type { Orientation, PagePreset } from "./exportSheet";
 
+export const DEFAULT_FISCAL_YEAR = "令和8年度";
+
 export const MEMO_BLOCKS = ["main", "notice", "request", "message"] as const;
 export type MemoBlock = (typeof MEMO_BLOCKS)[number];
 
@@ -63,6 +65,7 @@ export type Issue = {
   id: number;
   year: number;
   month: number;
+  fiscalYear: string;
   issueLabel: string;
   publishDate: string;
   heading: string;
@@ -89,6 +92,8 @@ export type Memo = {
 export type Photo = {
   id: number;
   url: string;
+  thumbUrl: string;
+  storagePath: string;
   caption: string;
   itemDate: string;
   createdAt: string;
@@ -196,7 +201,7 @@ export type BackupPayload = {
       blocks: Block[];
     }[];
     birthdays: Birthday[];
-    issues: Issue[];
+    issues: (Omit<Issue, "fiscalYear"> & { fiscalYear?: string })[];
     memos: {
       id: number;
       issueId: number;

@@ -70,6 +70,7 @@ const FIELD_MAP = {
     noticeText: { maxLength: 5000 },
     requestText: { maxLength: 5000 },
     messageText: { maxLength: 2000 },
+    fiscalYear: { maxLength: 40 },
     issueLabel: { maxLength: 40 },
     publishDate: { maxLength: 40 },
   },

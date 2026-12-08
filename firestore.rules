@@ -44,20 +44,21 @@ service cloud.firestore {
     //   - updatedAt: int (>= 0)
     //
     // Collection: /users/{uid}/issues/{issueId}
-    // Fields (all required):
-    //   - id: int (> 0, immutable)
-    //   - year: int (2020..2100)
-    //   - month: int (1..12)
-    //   - issueLabel: string (0..40)
-    //   - publishDate: string (0..40)
-    //   - heading: string (0..80)
-    //   - mainText: string (0..20000)
-    //   - noticeText: string (0..5000)
-    //   - requestText: string (0..5000)
-    //   - messageText: string (0..2000)
-    //   - templateId: null | int (> 0)
-    //   - createdAt: int (>= 0, immutable)
-    //   - updatedAt: int (>= 0)
+    // Fields:
+    //   - id: int (> 0, immutable, required)
+    //   - year: int (2020..2100, required)
+    //   - month: int (1..12, required)
+    //   - fiscalYear: string (0..40, optional)
+    //   - issueLabel: string (0..40, required)
+    //   - publishDate: string (0..40, required)
+    //   - heading: string (0..80, required)
+    //   - mainText: string (0..20000, required)
+    //   - noticeText: string (0..5000, required)
+    //   - requestText: string (0..5000, required)
+    //   - messageText: string (0..2000, required)
+    //   - templateId: null | int (> 0, required)
+    //   - createdAt: int (>= 0, immutable, required)
+    //   - updatedAt: int (>= 0, required)
     //
     // Collection: /users/{uid}/memos/{memoId}
     // Fields (all required):
@@ -69,14 +70,17 @@ service cloud.firestore {
     //   - createdAt: int (>= 0, immutable)
     //
     // Collection: /users/{uid}/photos/{photoId}
-    // Fields (all required):
-    //   - id: int (> 0, immutable)
-    //   - issueId: int (> 0, immutable)
-    //   - storagePath: string (1..500, immutable)
-    //   - mimeType: string (1..100, immutable)
-    //   - caption: string (0..200)
-    //   - itemDate: string (0..20)
-    //   - createdAt: int (>= 0, immutable)
+    // Fields:
+    //   - id: int (> 0, immutable, required)
+    //   - issueId: int (> 0, immutable, required)
+    //   - storagePath: string (1..500, immutable, required)
+    //   - mimeType: string (1..100, immutable, required)
+    //   - caption: string (0..200, required)
+    //   - itemDate: string (0..20, required)
+    //   - createdAt: int (>= 0, immutable, required)
+    //   - thumbStoragePath: string (0..500, optional)
+    //   - downloadUrl: string (0..2000, optional)
+    //   - thumbUrl: string (0..2000, optional)
     //
     // Collection: /users/{uid}/events/{eventId}
     // Fields (all required):
@@ -113,6 +117,10 @@ service cloud.firestore {
 
     function hasExactFields(data, fields) {
       return data.keys().hasAll(fields) && data.keys().hasOnly(fields);
+    }
+
+    function hasRequiredAndAllowedFields(data, requiredFields, allowedFields) {
+      return data.keys().hasAll(requiredFields) && data.keys().hasOnly(allowedFields);
     }
 
     function areImmutableFieldsUnchanged(fields) {
@@ -216,24 +224,44 @@ service cloud.firestore {
     }
 
     function isValidIssue(data) {
-      return hasExactFields(data, [
-          'id',
-          'year',
-          'month',
-          'issueLabel',
-          'publishDate',
-          'heading',
-          'mainText',
-          'noticeText',
-          'requestText',
-          'messageText',
-          'templateId',
-          'createdAt',
-          'updatedAt'
-        ])
+      return hasRequiredAndAllowedFields(
+          data,
+          [
+            'id',
+            'year',
+            'month',
+            'issueLabel',
+            'publishDate',
+            'heading',
+            'mainText',
+            'noticeText',
+            'requestText',
+            'messageText',
+            'templateId',
+            'createdAt',
+            'updatedAt'
+          ],
+          [
+            'id',
+            'year',
+            'month',
+            'fiscalYear',
+            'issueLabel',
+            'publishDate',
+            'heading',
+            'mainText',
+            'noticeText',
+            'requestText',
+            'messageText',
+            'templateId',
+            'createdAt',
+            'updatedAt'
+          ]
+        )
         && isPositiveInt(data.id)
         && isIntInRange(data.year, 2020, 2100)
         && isIntInRange(data.month, 1, 12)
+        && (!('fiscalYear' in data) || isValidString(data.fiscalYear, 0, 40))
         && isValidString(data.issueLabel, 0, 40)
         && isValidString(data.publishDate, 0, 40)
         && isValidString(data.heading, 0, 80)
@@ -267,22 +295,40 @@ service cloud.firestore {
     }
 
     function isValidPhoto(data) {
-      return hasExactFields(data, [
-          'id',
-          'issueId',
-          'storagePath',
-          'mimeType',
-          'caption',
-          'itemDate',
-          'createdAt'
-        ])
+      return hasRequiredAndAllowedFields(
+          data,
+          [
+            'id',
+            'issueId',
+            'storagePath',
+            'mimeType',
+            'caption',
+            'itemDate',
+            'createdAt'
+          ],
+          [
+            'id',
+            'issueId',
+            'storagePath',
+            'mimeType',
+            'caption',
+            'itemDate',
+            'createdAt',
+            'thumbStoragePath',
+            'downloadUrl',
+            'thumbUrl'
+          ]
+        )
         && isPositiveInt(data.id)
         && isPositiveInt(data.issueId)
         && isValidString(data.storagePath, 1, 500)
         && isValidString(data.mimeType, 1, 100)
         && isValidString(data.caption, 0, 200)
         && isValidString(data.itemDate, 0, 20)
-        && isNonNegativeInt(data.createdAt);
+        && isNonNegativeInt(data.createdAt)
+        && (!('thumbStoragePath' in data) || isValidString(data.thumbStoragePath, 0, 500))
+        && (!('downloadUrl' in data) || isValidString(data.downloadUrl, 0, 2000))
+        && (!('thumbUrl' in data) || isValidString(data.thumbUrl, 0, 2000));
     }
 
     function isValidEvent(data) {

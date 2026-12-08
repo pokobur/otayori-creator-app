@@ -20,6 +20,7 @@ import {
   uploadBytes,
 } from "firebase/storage";
 import { auth, db, functions, storage } from "./firebase";
+import { createThumbnailFromBytes } from "./photoAssets";
 import {
   assembleRuleCaptionSuggestion,
   assembleRuleDraft,
@@ -32,6 +33,7 @@ import {
   AI_DEFAULT_MODELS,
   AI_PROVIDERS,
   DEFAULT_BLOCKS,
+  DEFAULT_FISCAL_YEAR,
   MEMO_BLOCKS,
   ORIENTATIONS,
   PAGE_PRESETS,
@@ -88,6 +90,7 @@ type FsIssueDoc = {
   id: number;
   year: number;
   month: number;
+  fiscalYear?: string;
   issueLabel: string;
   publishDate: string;
   heading: string;
@@ -113,6 +116,9 @@ type FsPhotoDoc = {
   id: number;
   issueId: number;
   storagePath: string;
+  thumbStoragePath?: string;
+  downloadUrl?: string;
+  thumbUrl?: string;
   mimeType: string;
   caption: string;
   itemDate: string;
@@ -136,9 +142,11 @@ type FsBirthdayDoc = {
 };
 
 const photoDataUrlCache = new Map<string, string>();
+const photoDownloadUrlCache = new Map<string, string>();
 
 export function clearPhotoDataUrlCache(): void {
   photoDataUrlCache.clear();
+  photoDownloadUrlCache.clear();
 }
 
 function requireUid(): string {
@@ -208,7 +216,7 @@ async function fetchPhotoBase64ViaFn(
   );
 }
 
-async function resolvePhotoUrl(storagePath: string): Promise<string> {
+async function resolvePhotoDataUrl(storagePath: string): Promise<string> {
   const cached = photoDataUrlCache.get(storagePath);
   if (cached) return cached;
   const objRef = ref(storage, storagePath);
@@ -233,6 +241,39 @@ async function resolvePhotoUrl(storagePath: string): Promise<string> {
     // Fall back to download URL as last resort.
   }
   return getDownloadURL(objRef);
+}
+
+async function resolvePhotoCdnUrls(
+  uid: string,
+  row: FsPhotoDoc,
+): Promise<{ url: string; thumbUrl: string }> {
+  if (row.downloadUrl) {
+    return {
+      url: row.downloadUrl,
+      thumbUrl: row.thumbUrl || row.downloadUrl,
+    };
+  }
+  let url = photoDownloadUrlCache.get(row.storagePath);
+  if (!url) {
+    url = await getDownloadURL(ref(storage, row.storagePath));
+    photoDownloadUrlCache.set(row.storagePath, url);
+    void updateDoc(userDoc(uid, "photos", row.id), {
+      downloadUrl: url,
+    }).catch(() => undefined);
+  }
+  let thumbUrl = url;
+  if (row.thumbStoragePath) {
+    const cachedThumb = photoDownloadUrlCache.get(row.thumbStoragePath);
+    if (cachedThumb) {
+      thumbUrl = cachedThumb;
+    } else {
+      thumbUrl = await getDownloadURL(ref(storage, row.thumbStoragePath)).catch(
+        () => url!,
+      );
+      photoDownloadUrlCache.set(row.thumbStoragePath, thumbUrl);
+    }
+  }
+  return { url, thumbUrl };
 }
 
 function normalizeTheme(raw: string): ThemeKey {
@@ -272,6 +313,7 @@ function toIssue(d: FsIssueDoc): Issue {
     id: d.id,
     year: d.year,
     month: d.month,
+    fiscalYear: d.fiscalYear !== undefined ? d.fiscalYear : DEFAULT_FISCAL_YEAR,
     issueLabel: d.issueLabel ?? "",
     publishDate: d.publishDate ?? "",
     heading: d.heading ?? "",
@@ -416,6 +458,7 @@ export const firebaseApi = {
       id,
       year: args.year,
       month: args.month,
+      fiscalYear: DEFAULT_FISCAL_YEAR,
       issueLabel: "",
       publishDate: "",
       heading: "",
@@ -433,6 +476,7 @@ export const firebaseApi = {
 
   async updateIssue(args: {
     id: number;
+    fiscalYear?: string;
     issueLabel?: string;
     publishDate?: string;
     heading?: string;
@@ -444,6 +488,9 @@ export const firebaseApi = {
   }): Promise<{ ok: true }> {
     const uid = requireUid();
     const patch: Partial<FsIssueDoc> = { updatedAt: Date.now() };
+    if (args.fiscalYear !== undefined) {
+      patch.fiscalYear = args.fiscalYear.trim().slice(0, 40);
+    }
     if (args.issueLabel !== undefined) patch.issueLabel = args.issueLabel.trim();
     if (args.publishDate !== undefined) patch.publishDate = args.publishDate.trim();
     if (args.heading !== undefined) patch.heading = args.heading;
@@ -468,7 +515,14 @@ export const firebaseApi = {
       const p = d.data() as FsPhotoDoc;
       if (p.storagePath) {
         photoDataUrlCache.delete(p.storagePath);
+        photoDownloadUrlCache.delete(p.storagePath);
         await deleteObject(ref(storage, p.storagePath)).catch(() => undefined);
+      }
+      if (p.thumbStoragePath) {
+        photoDownloadUrlCache.delete(p.thumbStoragePath);
+        await deleteObject(ref(storage, p.thumbStoragePath)).catch(
+          () => undefined,
+        );
       }
     }
 
@@ -572,21 +626,39 @@ export const firebaseApi = {
       .map((r) => ({ ...r, createdAtMs: r.createdAt || Date.now() }))
       .sort(compareByItemDate);
     const photos = await Promise.all(
-      rows.map(async (r) => ({
-        id: r.id,
-        url: await resolvePhotoUrl(r.storagePath),
-        caption: r.caption ?? "",
-        itemDate: resolveItemDate(r),
-        createdAt: new Date(r.createdAtMs).toISOString(),
-      })),
+      rows.map(async (r) => {
+        const { url, thumbUrl } = await resolvePhotoCdnUrls(uid, r);
+        return {
+          id: r.id,
+          url,
+          thumbUrl,
+          storagePath: r.storagePath,
+          caption: r.caption ?? "",
+          itemDate: resolveItemDate(r),
+          createdAt: new Date(r.createdAtMs).toISOString(),
+        };
+      }),
     );
     return { photos };
+  },
+
+  async resolvePhotosForExport(photos: Photo[]): Promise<Photo[]> {
+    requireUid();
+    return Promise.all(
+      photos.map(async (p) => {
+        if (!p.storagePath) return p;
+        const dataUrl = await resolvePhotoDataUrl(p.storagePath);
+        return { ...p, url: dataUrl };
+      }),
+    );
   },
 
   async addPhoto(args: {
     issueId: number;
     dataBase64: string;
     mimeType: string;
+    thumbBase64?: string;
+    thumbMimeType?: string;
     caption?: string;
     itemDate?: string;
   }): Promise<{ id: number }> {
@@ -594,16 +666,50 @@ export const firebaseApi = {
     if (!args.mimeType.startsWith("image/")) {
       throw new Error("画像ファイルを選んでください");
     }
+    const baseName = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    const storagePath = `users/${uid}/photos/${args.issueId}/${baseName}`;
     const bytes = base64ToUint8Array(args.dataBase64);
-    const storagePath = `users/${uid}/photos/${args.issueId}/${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    await uploadBytes(ref(storage, storagePath), bytes, {
-      contentType: args.mimeType,
-    });
+    const fullRef = ref(storage, storagePath);
+
+    const hasThumb = Boolean(args.thumbBase64);
+    const thumbStoragePath = hasThumb
+      ? `users/${uid}/photos/${args.issueId}/${baseName}_thumb`
+      : undefined;
+    const thumbRef = thumbStoragePath ? ref(storage, thumbStoragePath) : null;
+
+    await Promise.all([
+      uploadBytes(fullRef, bytes, { contentType: args.mimeType }),
+      ...(hasThumb && thumbRef && args.thumbBase64
+        ? [
+            uploadBytes(thumbRef, base64ToUint8Array(args.thumbBase64), {
+              contentType: args.thumbMimeType || "image/jpeg",
+            }),
+          ]
+        : []),
+    ]);
+
+    const [downloadUrl, thumbUrl] = await Promise.all([
+      getDownloadURL(fullRef),
+      thumbRef ? getDownloadURL(thumbRef) : Promise.resolve(""),
+    ]);
+
+    photoDataUrlCache.set(
+      storagePath,
+      `data:${args.mimeType};base64,${args.dataBase64}`,
+    );
+    photoDownloadUrlCache.set(storagePath, downloadUrl);
+    if (thumbStoragePath && thumbUrl) {
+      photoDownloadUrlCache.set(thumbStoragePath, thumbUrl);
+    }
+
     const id = await allocateId(uid, "photo");
     const docData: FsPhotoDoc = {
       id,
       issueId: args.issueId,
       storagePath,
+      ...(thumbStoragePath ? { thumbStoragePath } : {}),
+      downloadUrl,
+      thumbUrl: thumbUrl || downloadUrl,
       mimeType: args.mimeType,
       caption: (args.caption ?? "").trim().slice(0, 200),
       itemDate: args.itemDate ?? todayIsoDate(),
@@ -676,7 +782,14 @@ export const firebaseApi = {
       const p = snap.data() as FsPhotoDoc;
       if (p.storagePath) {
         photoDataUrlCache.delete(p.storagePath);
+        photoDownloadUrlCache.delete(p.storagePath);
         await deleteObject(ref(storage, p.storagePath)).catch(() => undefined);
+      }
+      if (p.thumbStoragePath) {
+        photoDownloadUrlCache.delete(p.thumbStoragePath);
+        await deleteObject(ref(storage, p.thumbStoragePath)).catch(
+          () => undefined,
+        );
       }
       await deleteDoc(snap.ref);
     }
@@ -1106,6 +1219,7 @@ export const firebaseApi = {
           id: number;
           year: number;
           month: number;
+          fiscalYear?: string;
           issueLabel?: string;
           publishDate?: string;
           heading?: string;
@@ -1167,7 +1281,14 @@ export const firebaseApi = {
       const p = snap.data() as FsPhotoDoc;
       if (p.storagePath) {
         photoDataUrlCache.delete(p.storagePath);
+        photoDownloadUrlCache.delete(p.storagePath);
         await deleteObject(ref(storage, p.storagePath)).catch(() => undefined);
+      }
+      if (p.thumbStoragePath) {
+        photoDownloadUrlCache.delete(p.thumbStoragePath);
+        await deleteObject(ref(storage, p.thumbStoragePath)).catch(
+          () => undefined,
+        );
       }
     }
 
@@ -1243,6 +1364,9 @@ export const firebaseApi = {
           id: iss.id,
           year: iss.year,
           month: iss.month,
+          fiscalYear: (
+            iss.fiscalYear !== undefined ? iss.fiscalYear : DEFAULT_FISCAL_YEAR
+          ).slice(0, 40),
           issueLabel: (iss.issueLabel ?? "").slice(0, 40),
           publishDate: (iss.publishDate ?? "").slice(0, 40),
           heading: (iss.heading ?? "").slice(0, 80),
@@ -1289,14 +1413,49 @@ export const firebaseApi = {
       if (!p.dataBase64) continue;
       const mime = p.mimeType || "image/png";
       const bytes = base64ToUint8Array(p.dataBase64);
-      const storagePath = `users/${uid}/photos/${p.issueId}/${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      await uploadBytes(ref(storage, storagePath), bytes, { contentType: mime });
+      const baseName = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      const storagePath = `users/${uid}/photos/${p.issueId}/${baseName}`;
+      const fullRef = ref(storage, storagePath);
+      const thumb = await createThumbnailFromBytes(bytes, mime);
+      const thumbStoragePath = thumb
+        ? `users/${uid}/photos/${p.issueId}/${baseName}_thumb`
+        : undefined;
+      const thumbRef = thumbStoragePath
+        ? ref(storage, thumbStoragePath)
+        : null;
+
+      await Promise.all([
+        uploadBytes(fullRef, bytes, { contentType: mime }),
+        ...(thumb && thumbRef
+          ? [
+              uploadBytes(
+                thumbRef,
+                base64ToUint8Array(thumb.thumbBase64),
+                { contentType: thumb.thumbMimeType },
+              ),
+            ]
+          : []),
+      ]);
+      const [downloadUrl, thumbUrl] = await Promise.all([
+        getDownloadURL(fullRef),
+        thumbRef ? getDownloadURL(thumbRef) : Promise.resolve(""),
+      ]);
+
+      photoDataUrlCache.set(storagePath, `data:${mime};base64,${p.dataBase64}`);
+      photoDownloadUrlCache.set(storagePath, downloadUrl);
+      if (thumbStoragePath && thumbUrl) {
+        photoDownloadUrlCache.set(thumbStoragePath, thumbUrl);
+      }
+
       writes.push({
         ref: userDoc(uid, "photos", p.id),
         data: {
           id: p.id,
           issueId: p.issueId,
           storagePath,
+          ...(thumbStoragePath ? { thumbStoragePath } : {}),
+          downloadUrl,
+          thumbUrl: thumbUrl || downloadUrl,
           mimeType: mime.slice(0, 100),
           caption: (p.caption ?? "").slice(0, 200),
           itemDate: (p.itemDate ?? "").slice(0, 20),
