@@ -3405,11 +3405,6 @@ function TemplateTab({
               左側のハンドル（⋮⋮）をドラッグ（スマホは指で押さえて移動）するか「↑↓」ボタンで並び替えられます。各ブロックを「半幅」にすると、隣の半幅ブロックと横並びになり、変更内容は自動で保存されます。
             </p>
             {(() => {
-              const displayedBlocks =
-                dragIndex !== null && overIndex !== null
-                  ? reorderList(blocks, dragIndex, overIndex)
-                  : blocks;
-
               const findTargetBlockIndex = (
                 clientX: number,
                 clientY: number,
@@ -3417,7 +3412,7 @@ function TemplateTab({
                 let hitIndex: number | null = null;
                 let closestIndex: number | null = null;
                 let closestDist = Number.POSITIVE_INFINITY;
-                displayedBlocks.forEach((blk, idx) => {
+                blocks.forEach((blk, idx) => {
                   const el = blockItemRefs.current.get(blk.key);
                   if (!el) return;
                   const rect = el.getBoundingClientRect();
@@ -3456,9 +3451,12 @@ function TemplateTab({
 
               return (
                 <ul className="grid grid-cols-1 gap-2 md:grid-cols-2">
-                  {displayedBlocks.map((b, i) => {
-                    const isDragged =
-                      dragIndex !== null && overIndex === i;
+                  {blocks.map((b, i) => {
+                    const isDragged = dragIndex === i;
+                    const isDropTarget =
+                      dragIndex !== null &&
+                      overIndex === i &&
+                      overIndex !== dragIndex;
                     return (
                       <li
                         key={b.key}
@@ -3467,11 +3465,15 @@ function TemplateTab({
                           else blockItemRefs.current.delete(b.key);
                         }}
                         className={`flex flex-wrap items-center gap-2 rounded-[var(--radius)] border bg-[var(--surface)] p-3 transition ${
-                          isDragged
-                            ? "border-[var(--accent)] bg-[var(--accent-soft)] shadow-lg ring-2 ring-[var(--accent)]/30"
-                            : b.width === "half"
-                              ? "border-dashed border-[var(--accent)]"
-                              : "border-[var(--border)] md:col-span-2"
+                          b.width === "half" ? "" : "md:col-span-2"
+                        } ${
+                          isDropTarget
+                            ? "border-2 border-[var(--accent)] bg-[var(--accent-soft)] shadow-lg ring-2 ring-[var(--accent)]/30"
+                            : isDragged
+                              ? "border-[var(--accent)] opacity-70 shadow-md ring-2 ring-[var(--accent)]/20"
+                              : b.width === "half"
+                                ? "border-dashed border-[var(--accent)]"
+                                : "border-[var(--border)]"
                         }`}
                       >
                         <button
@@ -3501,10 +3503,9 @@ function TemplateTab({
                               nextIdx !== dragStateRef.current.overIdx
                             ) {
                               dragStateRef.current = {
-                                dragIdx: nextIdx,
+                                dragIdx: dragStateRef.current.dragIdx,
                                 overIdx: nextIdx,
                               };
-                              setDragIndex(nextIdx);
                               setOverIndex(nextIdx);
                             }
                           }}
@@ -4110,7 +4111,25 @@ function PreviewTab({
         blocks: templateDraft.blocks,
       }
     : savedTemplate;
-  const spec = resolvePageSpec(template);
+  const spec = useMemo(
+    () =>
+      resolvePageSpec(
+        template
+          ? {
+              orientation: template.orientation,
+              pagePreset: template.pagePreset,
+              customWidthMm: template.customWidthMm,
+              customHeightMm: template.customHeightMm,
+            }
+          : null,
+      ),
+    [
+      template?.orientation,
+      template?.pagePreset,
+      template?.customWidthMm,
+      template?.customHeightMm,
+    ],
+  );
   const photos = useQuery({
     queryKey: ["photos", issue.id],
     queryFn: () => api.listPhotos({ issueId: issue.id }),
@@ -4127,13 +4146,26 @@ function PreviewTab({
 
   const photosRef = useRef<Photo[]>([]);
   photosRef.current = photos.data?.photos ?? [];
+  const exportMetaRef = useRef({
+    spec,
+    usePhotos,
+    year: issue.year,
+    month: issue.month,
+  });
+  exportMetaRef.current = {
+    spec,
+    usePhotos,
+    year: issue.year,
+    month: issue.month,
+  };
 
   useEffect(() => {
     if (!exporting) return;
     let cancelled = false;
     const run = async () => {
       try {
-        const resolved = usePhotos
+        const meta = exportMetaRef.current;
+        const resolved = meta.usePhotos
           ? await api.resolvePhotosForExport(photosRef.current)
           : [];
         if (cancelled) return;
@@ -4145,11 +4177,11 @@ function PreviewTab({
         const el = exportRef.current;
         if (!el) throw new Error("書き出し用のプレビューを生成できませんでした");
         await waitForImages(el);
-        const baseName = `おたより_${issue.year}年${issue.month}月号`;
+        const baseName = `おたより_${meta.year}年${meta.month}月号`;
         if (exporting === "pdf") {
-          await downloadNewsletterPdf(el, `${baseName}.pdf`, spec);
+          await downloadNewsletterPdf(el, `${baseName}.pdf`, meta.spec);
         } else {
-          await downloadNewsletterPng(el, `${baseName}.png`, spec);
+          await downloadNewsletterPng(el, `${baseName}.png`, meta.spec);
         }
       } catch (e) {
         if (!cancelled) {
@@ -4170,7 +4202,7 @@ function PreviewTab({
     return () => {
       cancelled = true;
     };
-  }, [exporting, issue.year, issue.month, spec, usePhotos]);
+  }, [exporting]);
 
   return (
     <div className="flex flex-col gap-4">
@@ -4239,7 +4271,7 @@ function PreviewTab({
           birthdays={birthdays.data?.birthdays ?? []}
         />
       </div>
-      {exporting && (
+      {exporting && exportPhotos !== null && (
         <div
           aria-hidden="true"
           style={{
@@ -4256,7 +4288,7 @@ function PreviewTab({
               facilityName={facilityName}
               contactText={contactText}
               usePhotos={usePhotos}
-              photos={exportPhotos ?? photos.data?.photos ?? []}
+              photos={exportPhotos}
               events={events.data?.events ?? []}
               birthdays={birthdays.data?.birthdays ?? []}
               exactSize={{ width: spec.cssWidth, height: spec.cssHeight }}
