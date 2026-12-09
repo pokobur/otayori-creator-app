@@ -4174,13 +4174,13 @@ function NewsletterSheet({
     }
     return (
       <h3
-        className={`font-display mb-2 flex items-center gap-1.5 ${
+        className={`font-display mb-2 flex items-center gap-1.5 leading-snug ${
           block?.fontSize !== undefined ? "" : "text-[15px]"
         } ${block?.bold === false ? "" : "font-bold"}`}
         style={style}
       >
-        <Star size={15} fill={color} strokeWidth={0} />
-        <span>{text}</span>
+        <Star size={15} fill={color} strokeWidth={0} className="shrink-0" />
+        <span className="min-w-0 flex-1">{text}</span>
       </h3>
     );
   };
