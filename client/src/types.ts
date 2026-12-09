@@ -1,4 +1,12 @@
 import type { Orientation, PagePreset } from "./exportSheet";
+import type { IssueInlineStyles } from "./richText";
+
+export type {
+  InlineStyleSpan,
+  IssueInlineStyles,
+  RichRun,
+  RichTextFieldKey,
+} from "./richText";
 
 export const DEFAULT_FISCAL_YEAR = "令和8年度";
 
@@ -76,6 +84,7 @@ export type Issue = {
   noticeText: string;
   requestText: string;
   messageText: string;
+  inlineStyles?: IssueInlineStyles;
   templateId: number | null;
   createdAt: string;
 };

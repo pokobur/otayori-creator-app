@@ -57,6 +57,8 @@ service cloud.firestore {
     //   - requestText: string (0..5000, required)
     //   - messageText: string (0..2000, required)
     //   - templateId: null | int (> 0, required)
+    //   - inlineStyles: map (optional; allowed keys: heading, mainText,
+    //       noticeText, requestText, messageText; each value list size <= 200)
     //   - createdAt: int (>= 0, immutable, required)
     //   - updatedAt: int (>= 0, required)
     //
@@ -141,6 +143,26 @@ service cloud.firestore {
 
     function isPositiveInt(val) {
       return val is int && val > 0;
+    }
+
+    function isValidInlineStyleList(val) {
+      return val is list && val.size() <= 200;
+    }
+
+    function isValidInlineStyles(styles) {
+      return styles is map
+        && styles.keys().hasOnly([
+          'heading',
+          'mainText',
+          'noticeText',
+          'requestText',
+          'messageText'
+        ])
+        && (!('heading' in styles) || isValidInlineStyleList(styles['heading']))
+        && (!('mainText' in styles) || isValidInlineStyleList(styles['mainText']))
+        && (!('noticeText' in styles) || isValidInlineStyleList(styles['noticeText']))
+        && (!('requestText' in styles) || isValidInlineStyleList(styles['requestText']))
+        && (!('messageText' in styles) || isValidInlineStyleList(styles['messageText']));
     }
 
     // ===============================================================
@@ -254,6 +276,7 @@ service cloud.firestore {
             'requestText',
             'messageText',
             'templateId',
+            'inlineStyles',
             'createdAt',
             'updatedAt'
           ]
@@ -270,6 +293,7 @@ service cloud.firestore {
         && isValidString(data.requestText, 0, 5000)
         && isValidString(data.messageText, 0, 2000)
         && (data.templateId == null || isPositiveInt(data.templateId))
+        && (!('inlineStyles' in data) || isValidInlineStyles(data.inlineStyles))
         && isNonNegativeInt(data.createdAt)
         && isNonNegativeInt(data.updatedAt);
     }

@@ -37,6 +37,17 @@ Type,
 X,
 } from "lucide-react";
 import { api } from "./api";
+import { RichTextEditor } from "./RichTextEditor";
+import {
+  buildRichRuns,
+  hasAnyInlineStyles,
+  hasFieldInlineStyles,
+  splitRichParagraphs,
+  type InlineStyleSpan,
+  type IssueInlineStyles,
+  type RichRun,
+  type RichTextFieldKey,
+} from "./richText";
 import {
   downloadNewsletterPdf,
   downloadNewsletterPng,
@@ -907,6 +918,9 @@ function DraftTab({
   const [noticeText, setNoticeText] = useState(issue.noticeText);
   const [requestText, setRequestText] = useState(issue.requestText);
   const [messageText, setMessageText] = useState(issue.messageText);
+  const [inlineStyles, setInlineStyles] = useState<IssueInlineStyles>(
+    issue.inlineStyles ?? {},
+  );
   const [draft, setDraft] = useState<DraftResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [savedNote, setSavedNote] = useState<string | null>(null);
@@ -924,6 +938,7 @@ function DraftTab({
     noticeText: issue.noticeText,
     requestText: issue.requestText,
     messageText: issue.messageText,
+    inlineStyles: issue.inlineStyles ?? ({} as IssueInlineStyles),
   });
 
   useEffect(() => {
@@ -943,6 +958,7 @@ function DraftTab({
     setNoticeText(issue.noticeText);
     setRequestText(issue.requestText);
     setMessageText(issue.messageText);
+    setInlineStyles(issue.inlineStyles ?? {});
     latestDraftRef.current = {
       issueId: issue.id,
       heading: issue.heading,
@@ -950,6 +966,7 @@ function DraftTab({
       noticeText: issue.noticeText,
       requestText: issue.requestText,
       messageText: issue.messageText,
+      inlineStyles: issue.inlineStyles ?? {},
     };
     draftDirtyRef.current = false;
     setDraftSaveStatus("idle");
@@ -1027,6 +1044,7 @@ function DraftTab({
         noticeText: snap.noticeText,
         requestText: snap.requestText,
         messageText: snap.messageText,
+        inlineStyles: snap.inlineStyles,
       }),
     onMutate: () => {
       if (draftMountedRef.current) setDraftSaveStatus("saving");
@@ -1041,7 +1059,8 @@ function DraftTab({
         cur.mainText === snap.mainText &&
         cur.noticeText === snap.noticeText &&
         cur.requestText === snap.requestText &&
-        cur.messageText === snap.messageText;
+        cur.messageText === snap.messageText &&
+        JSON.stringify(cur.inlineStyles) === JSON.stringify(snap.inlineStyles);
       if (unchangedSinceSnap) {
         draftDirtyRef.current = false;
         setDraftSaveStatus("saved");
@@ -1071,6 +1090,7 @@ function DraftTab({
         noticeText: snap.noticeText,
         requestText: snap.requestText,
         messageText: snap.messageText,
+        inlineStyles: snap.inlineStyles,
       })
       .then(() => queryClient.invalidateQueries({ queryKey: ["issues"] }))
       .catch(() => undefined);
@@ -1100,24 +1120,53 @@ function DraftTab({
     }, 800);
   };
 
+  const blockKeyToField = (b: MemoBlockKey): RichTextFieldKey =>
+    b === "main"
+      ? "mainText"
+      : b === "notice"
+        ? "noticeText"
+        : b === "request"
+          ? "requestText"
+          : "messageText";
+
   const fieldOf = (b: MemoBlockKey): string =>
     b === "main" ? mainText : b === "notice" ? noticeText : b === "request" ? requestText : messageText;
-  const setFieldOf = (b: MemoBlockKey, v: string, immediate = false) => {
-    if (b === "main") {
-      setMainText(v);
-      latestDraftRef.current.mainText = v;
-    } else if (b === "notice") {
-      setNoticeText(v);
-      latestDraftRef.current.noticeText = v;
-    } else if (b === "request") {
-      setRequestText(v);
-      latestDraftRef.current.requestText = v;
+
+  const updateFieldWithSpans = (
+    fieldKey: RichTextFieldKey,
+    nextText: string,
+    nextSpans: InlineStyleSpan[],
+    immediate = false,
+  ) => {
+    if (fieldKey === "heading") {
+      setHeading(nextText);
+      latestDraftRef.current.heading = nextText;
+    } else if (fieldKey === "mainText") {
+      setMainText(nextText);
+      latestDraftRef.current.mainText = nextText;
+    } else if (fieldKey === "noticeText") {
+      setNoticeText(nextText);
+      latestDraftRef.current.noticeText = nextText;
+    } else if (fieldKey === "requestText") {
+      setRequestText(nextText);
+      latestDraftRef.current.requestText = nextText;
     } else {
-      setMessageText(v);
-      latestDraftRef.current.messageText = v;
+      setMessageText(nextText);
+      latestDraftRef.current.messageText = nextText;
     }
+    const nextStyles: IssueInlineStyles = {
+      ...latestDraftRef.current.inlineStyles,
+    };
+    if (nextSpans.length > 0) {
+      nextStyles[fieldKey] = nextSpans;
+    } else {
+      delete nextStyles[fieldKey];
+    }
+    setInlineStyles(nextStyles);
+    latestDraftRef.current.inlineStyles = nextStyles;
     scheduleDraftSave(immediate);
   };
+
   const draftOf = (b: MemoBlockKey): string => {
     if (!draft) return "";
     return b === "main"
@@ -1131,17 +1180,26 @@ function DraftTab({
   const applyDraft = (b: MemoBlockKey, mode: "replace" | "append") => {
     const text = draftOf(b);
     if (!text) return;
+    const fk = blockKeyToField(b);
     const cur = fieldOf(b);
-    setFieldOf(
-      b,
-      mode === "append" && cur.trim() ? `${cur.trimEnd()}\n\n${text}` : text,
-      true,
-    );
+    if (mode === "append" && cur.trim()) {
+      updateFieldWithSpans(
+        fk,
+        `${cur.trimEnd()}\n\n${text}`,
+        latestDraftRef.current.inlineStyles[fk] ?? [],
+        true,
+      );
+    } else {
+      updateFieldWithSpans(fk, text, [], true);
+    }
     setConfirmBlock(null);
   };
   const onApplyClick = (b: MemoBlockKey) => {
-    if (fieldOf(b).trim()) setConfirmBlock(b);
-    else applyDraft(b, "replace");
+    if (fieldOf(b).trim() || hasFieldInlineStyles(inlineStyles, blockKeyToField(b))) {
+      setConfirmBlock(b);
+    } else {
+      applyDraft(b, "replace");
+    }
   };
 
   return (
@@ -1312,6 +1370,14 @@ function DraftTab({
               : "この下書きはルールベース（組み立て）で生成しました"}
           </p>
         )}
+        {hasAnyInlineStyles(inlineStyles) && (
+          <p
+            role="note"
+            className="rounded-[var(--radius)] border border-[var(--warn)]/40 bg-[var(--surface-alt)] px-3 py-2 text-xs font-bold leading-relaxed text-[var(--warn)]"
+          >
+            本文等に部分装飾が設定されています。下書きを「置き換える」で反映すると、その欄の文章と一緒に既存の部分装飾も消えます（「追記する」を選べば既存の装飾は保持されます）。
+          </p>
+        )}
         {draft && draft.missingBlocks.length > 0 && (
           <p role="alert" className="rounded-[var(--radius)] bg-[var(--surface-alt)] px-3 py-2 text-sm font-bold text-[var(--warn)]">
             テンプレートに無いブロック（{draft.missingBlocks.map((b) => MEMO_BLOCK_LABELS[b as MemoBlockKey]).join("・")}）向けのメモは、そのブロックの下書きとしては出さず、本文のたたき台へ寄せました。テンプレートにブロックを追加すると、その枠向けに作れます。
@@ -1373,6 +1439,11 @@ function DraftTab({
                         <p className="text-sm font-bold text-[var(--text)]">
                           {MEMO_BLOCK_LABELS[b]}欄にはすでに文章があります。どう反映しますか？
                         </p>
+                        {hasFieldInlineStyles(inlineStyles, blockKeyToField(b)) && (
+                          <p className="mt-1 text-xs font-bold text-[var(--warn)]">
+                            ※この欄には部分装飾が設定されています。「置き換える」を選ぶと既存の部分装飾も消えます（「追記する」を選ぶと既存装飾は残ります）。
+                          </p>
+                        )}
                         <div className="mt-2 flex flex-wrap gap-2">
                           <button
                             type="button"
@@ -1386,7 +1457,9 @@ function DraftTab({
                             onClick={() => applyDraft(b, "replace")}
                             className="rounded-[var(--radius)] border border-[var(--warn)] px-3 py-1.5 text-sm font-bold text-[var(--warn)]"
                           >
-                            置き換える（今の文章は消えます）
+                            {hasFieldInlineStyles(inlineStyles, blockKeyToField(b))
+                              ? "置き換える（文章と装飾が消えます）"
+                              : "置き換える（今の文章は消えます）"}
                           </button>
                           <button
                             type="button"
@@ -1420,75 +1493,76 @@ function DraftTab({
         )}
       </section>
 
-      <section className="flex flex-col gap-3">
-        <SectionTitle>見出しと本文</SectionTitle>
-        <label className="flex flex-col gap-1 text-sm text-[var(--dim)]">
-          メイン文章の見出し
-          <input
-            {...FIELDS.updateIssue.heading}
-            aria-label="メイン文章の見出し"
-            value={heading}
-            onChange={(e) => {
-              const v = e.target.value;
-              setHeading(v);
-              latestDraftRef.current.heading = v;
-              scheduleDraftSave();
-            }}
-            placeholder="例：1月の保育について"
-            className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[var(--text)]"
-          />
-        </label>
-        <label className="flex flex-col gap-1 text-sm text-[var(--dim)]">
-          本文
-          <textarea
-            {...FIELDS.updateIssue.mainText}
-            aria-label="本文"
-            value={mainText}
-            onChange={(e) => setFieldOf("main", e.target.value)}
-            rows={12}
-            placeholder="ここにメイン文章を書きます。上のたたき台を入れるところから始めるのがおすすめです。"
-            className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm leading-relaxed text-[var(--text)]"
-          />
-        </label>
+      <section className="flex flex-col gap-4">
+        <SectionTitle>見出しと本文（範囲選択で部分装飾）</SectionTitle>
+        <RichTextEditor
+          label="メイン文章の見出し"
+          ariaLabel="メイン文章の見出し"
+          placeholder="例：1月の保育について"
+          value={heading}
+          spans={inlineStyles.heading ?? []}
+          multiline={false}
+          maxLength={FIELDS.updateIssue.heading.maxLength ?? 80}
+          onChange={(nextText, nextSpans) =>
+            updateFieldWithSpans("heading", nextText, nextSpans)
+          }
+        />
+        <RichTextEditor
+          label="本文"
+          ariaLabel="本文"
+          placeholder="ここにメイン文章を書きます。上のたたき台を入れるところから始めるのがおすすめです。"
+          value={mainText}
+          spans={inlineStyles.mainText ?? []}
+          multiline
+          minRows={10}
+          maxLength={FIELDS.updateIssue.mainText.maxLength ?? 20000}
+          alwaysShowToolbar
+          onChange={(nextText, nextSpans) =>
+            updateFieldWithSpans("mainText", nextText, nextSpans)
+          }
+        />
         <p className="text-sm text-[var(--dim)]">
-          テンプレートに「お知らせ」「お願い・持ち物」「ひとこと」ブロックを置くと、ここで書いた文章がそれぞれの枠に入ります。
+          テンプレートに「お知らせ」「お願い・持ち物」「ひとこと」ブロックを置くと、ここで書いた文章や部分装飾がそれぞれの枠に入ります。
         </p>
-        <label className="flex flex-col gap-1 text-sm text-[var(--dim)]">
-          お知らせ文（目立つ枠で表示されます）
-          <textarea
-            {...FIELDS.updateIssue.noticeText}
-            aria-label="お知らせ文"
-            value={noticeText}
-            onChange={(e) => setFieldOf("notice", e.target.value)}
-            rows={3}
-            placeholder="例：来月から利用時間が変わります。詳しくは配布プリントをご覧ください。"
-            className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm leading-relaxed text-[var(--text)]"
-          />
-        </label>
-        <label className="flex flex-col gap-1 text-sm text-[var(--dim)]">
-          お願い・持ち物
-          <textarea
-            {...FIELDS.updateIssue.requestText}
-            aria-label="お願い・持ち物の文"
-            value={requestText}
-            onChange={(e) => setFieldOf("request", e.target.value)}
-            rows={3}
-            placeholder="例：水筒と着替えを毎日持たせてください。申込書の締切は15日です。"
-            className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm leading-relaxed text-[var(--text)]"
-          />
-        </label>
-        <label className="flex flex-col gap-1 text-sm text-[var(--dim)]">
-          ひとこと（施設からの一言）
-          <textarea
-            {...FIELDS.updateIssue.messageText}
-            aria-label="ひとことメッセージ"
-            value={messageText}
-            onChange={(e) => setFieldOf("message", e.target.value)}
-            rows={2}
-            placeholder="例：寒い日が続きます。体調に気をつけて、元気に過ごしましょう。"
-            className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm leading-relaxed text-[var(--text)]"
-          />
-        </label>
+        <RichTextEditor
+          label="お知らせ文（目立つ枠で表示されます）"
+          ariaLabel="お知らせ文"
+          placeholder="例：来月から利用時間が変わります。詳しくは配布プリントをご覧ください。"
+          value={noticeText}
+          spans={inlineStyles.noticeText ?? []}
+          multiline
+          minRows={3}
+          maxLength={FIELDS.updateIssue.noticeText.maxLength ?? 5000}
+          onChange={(nextText, nextSpans) =>
+            updateFieldWithSpans("noticeText", nextText, nextSpans)
+          }
+        />
+        <RichTextEditor
+          label="お願い・持ち物"
+          ariaLabel="お願い・持ち物の文"
+          placeholder="例：水筒と着替えを毎日持たせてください。申込書の締切は15日です。"
+          value={requestText}
+          spans={inlineStyles.requestText ?? []}
+          multiline
+          minRows={3}
+          maxLength={FIELDS.updateIssue.requestText.maxLength ?? 5000}
+          onChange={(nextText, nextSpans) =>
+            updateFieldWithSpans("requestText", nextText, nextSpans)
+          }
+        />
+        <RichTextEditor
+          label="ひとこと（施設からの一言）"
+          ariaLabel="ひとことメッセージ"
+          placeholder="例：寒い日が続きます。体調に気をつけて、元気に過ごしましょう。"
+          value={messageText}
+          spans={inlineStyles.messageText ?? []}
+          multiline
+          minRows={2}
+          maxLength={FIELDS.updateIssue.messageText.maxLength ?? 2000}
+          onChange={(nextText, nextSpans) =>
+            updateFieldWithSpans("messageText", nextText, nextSpans)
+          }
+        />
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
@@ -4010,11 +4084,30 @@ function newsletterTitleClass(title: string, cssWidth: number): string {
   return "[text-wrap:balance] break-normal text-[14px] sm:text-lg";
 }
 
-function splitParagraphs(text: string): string[] {
-  return text
-    .split(/\n{2,}/)
-    .map((p) => p.trim())
-    .filter((p) => p.length > 0);
+function RichRuns({ runs }: { runs: RichRun[] }) {
+  return (
+    <>
+      {runs.map((r, idx) => {
+        const hasStyle =
+          r.color !== undefined ||
+          r.fontSize !== undefined ||
+          r.bold !== undefined;
+        if (!hasStyle) {
+          return <span key={idx}>{r.text}</span>;
+        }
+        const style: React.CSSProperties = {};
+        if (r.color !== undefined) style.color = r.color;
+        if (r.fontSize !== undefined) style.fontSize = `${r.fontSize}px`;
+        if (r.bold === true) style.fontWeight = 700;
+        else if (r.bold === false) style.fontWeight = 400;
+        return (
+          <span key={idx} style={style}>
+            {r.text}
+          </span>
+        );
+      })}
+    </>
+  );
 }
 
 function NewsletterSheet({
@@ -4050,12 +4143,27 @@ function NewsletterSheet({
     { key: "d-birthdays", type: "birthdays", heading: "お誕生日", width: "half" },
   ];
   const monthBirthdays = birthdays.filter((b) => b.month === issue.month);
-  const paragraphs = splitParagraphs(issue.mainText);
-  const noticeParagraphs = splitParagraphs(issue.noticeText);
-  const requestParagraphs = splitParagraphs(issue.requestText);
-  const messageParagraphs = splitParagraphs(issue.messageText);
+  const paragraphs = splitRichParagraphs(
+    issue.mainText,
+    issue.inlineStyles?.mainText,
+  );
+  const noticeParagraphs = splitRichParagraphs(
+    issue.noticeText,
+    issue.inlineStyles?.noticeText,
+  );
+  const requestParagraphs = splitRichParagraphs(
+    issue.requestText,
+    issue.inlineStyles?.requestText,
+  );
+  const messageParagraphs = splitRichParagraphs(
+    issue.messageText,
+    issue.inlineStyles?.messageText,
+  );
+  const mainHeadingRuns = issue.heading
+    ? buildRichRuns(issue.heading, issue.inlineStyles?.heading)
+    : null;
 
-  const headingStyle = (text: string, block?: Block) => {
+  const headingStyle = (text: React.ReactNode, block?: Block) => {
     const color = block?.textColor ?? theme.main;
     const style: React.CSSProperties = { color };
     if (block?.fontSize !== undefined) {
@@ -4072,7 +4180,7 @@ function NewsletterSheet({
         style={style}
       >
         <Star size={15} fill={color} strokeWidth={0} />
-        {text}
+        <span>{text}</span>
       </h3>
     );
   };
@@ -4147,16 +4255,23 @@ function NewsletterSheet({
           if (b.type === "main") {
             return (
               <section key={b.key}>
-                {headingStyle(issue.heading || b.heading || "今月の様子", b)}
+                {headingStyle(
+                  mainHeadingRuns ? (
+                    <RichRuns runs={mainHeadingRuns} />
+                  ) : (
+                    b.heading || "今月の様子"
+                  ),
+                  b,
+                )}
                 {paragraphs.length > 0 ? (
                   <div className="flex flex-col gap-2">
                     {paragraphs.map((p, i) => (
                       <p
                         key={i}
-                        className={`leading-relaxed ${b.fontSize === undefined ? "text-[13px]" : ""}`}
+                        className={`whitespace-pre-wrap leading-relaxed ${b.fontSize === undefined ? "text-[13px]" : ""}`}
                         style={bodyStyle}
                       >
-                        {p}
+                        <RichRuns runs={p} />
                       </p>
                     ))}
                   </div>
@@ -4257,12 +4372,12 @@ function NewsletterSheet({
                     {noticeParagraphs.map((p, i) => (
                       <p
                         key={i}
-                        className={`leading-relaxed ${
+                        className={`whitespace-pre-wrap leading-relaxed ${
                           b.fontSize === undefined ? "text-[13px] " : ""
                         }${b.bold === undefined ? "font-bold" : ""}`}
                         style={bodyStyle}
                       >
-                        {p}
+                        <RichRuns runs={p} />
                       </p>
                     ))}
                   </div>
@@ -4287,10 +4402,10 @@ function NewsletterSheet({
                     {requestParagraphs.map((p, i) => (
                       <p
                         key={i}
-                        className={`leading-relaxed ${b.fontSize === undefined ? "text-[13px]" : ""}`}
+                        className={`whitespace-pre-wrap leading-relaxed ${b.fontSize === undefined ? "text-[13px]" : ""}`}
                         style={bodyStyle}
                       >
-                        {p}
+                        <RichRuns runs={p} />
                       </p>
                     ))}
                   </div>
@@ -4311,10 +4426,10 @@ function NewsletterSheet({
                     {messageParagraphs.map((p, i) => (
                       <p
                         key={i}
-                        className={`leading-relaxed ${b.fontSize === undefined ? "text-[13px]" : ""}`}
+                        className={`whitespace-pre-wrap leading-relaxed ${b.fontSize === undefined ? "text-[13px]" : ""}`}
                         style={bodyStyle}
                       >
-                        {p}
+                        <RichRuns runs={p} />
                       </p>
                     ))}
                   </div>

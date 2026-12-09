@@ -20,6 +20,7 @@ import {
 } from "firebase/storage";
 import { auth, db, functions, storage } from "./firebase";
 import { createThumbnailFromBytes } from "./photoAssets";
+import { sanitizeIssueInlineStyles, type IssueInlineStyles } from "./richText";
 import {
   assembleRuleCaptionSuggestion,
   assembleRuleDraft,
@@ -97,6 +98,7 @@ type FsIssueDoc = {
   noticeText: string;
   requestText: string;
   messageText: string;
+  inlineStyles?: IssueInlineStyles;
   templateId: number | null;
   createdAt: number;
   updatedAt: number;
@@ -325,6 +327,18 @@ function toTemplate(d: FsTemplateDoc): Template {
 }
 
 function toIssue(d: FsIssueDoc): Issue {
+  const heading = d.heading ?? "";
+  const mainText = d.mainText ?? "";
+  const noticeText = d.noticeText ?? "";
+  const requestText = d.requestText ?? "";
+  const messageText = d.messageText ?? "";
+  const inlineStyles = sanitizeIssueInlineStyles(d.inlineStyles, {
+    heading,
+    mainText,
+    noticeText,
+    requestText,
+    messageText,
+  });
   return {
     id: d.id,
     year: d.year,
@@ -332,11 +346,12 @@ function toIssue(d: FsIssueDoc): Issue {
     fiscalYear: d.fiscalYear !== undefined ? d.fiscalYear : DEFAULT_FISCAL_YEAR,
     issueLabel: d.issueLabel ?? "",
     publishDate: d.publishDate ?? "",
-    heading: d.heading ?? "",
-    mainText: d.mainText ?? "",
-    noticeText: d.noticeText ?? "",
-    requestText: d.requestText ?? "",
-    messageText: d.messageText ?? "",
+    heading,
+    mainText,
+    noticeText,
+    requestText,
+    messageText,
+    ...(Object.keys(inlineStyles).length > 0 ? { inlineStyles } : {}),
     templateId: d.templateId ?? null,
     createdAt: new Date(d.createdAt || Date.now()).toISOString(),
   };
@@ -500,6 +515,7 @@ export const firebaseApi = {
     noticeText?: string;
     requestText?: string;
     messageText?: string;
+    inlineStyles?: IssueInlineStyles;
     templateId?: number | null;
   }): Promise<{ ok: true }> {
     const uid = requireUid();
@@ -514,6 +530,21 @@ export const firebaseApi = {
     if (args.noticeText !== undefined) patch.noticeText = args.noticeText;
     if (args.requestText !== undefined) patch.requestText = args.requestText;
     if (args.messageText !== undefined) patch.messageText = args.messageText;
+    if (args.inlineStyles !== undefined) {
+      patch.inlineStyles = sanitizeIssueInlineStyles(args.inlineStyles, {
+        ...(args.heading !== undefined ? { heading: args.heading } : {}),
+        ...(args.mainText !== undefined ? { mainText: args.mainText } : {}),
+        ...(args.noticeText !== undefined
+          ? { noticeText: args.noticeText }
+          : {}),
+        ...(args.requestText !== undefined
+          ? { requestText: args.requestText }
+          : {}),
+        ...(args.messageText !== undefined
+          ? { messageText: args.messageText }
+          : {}),
+      });
+    }
     if (args.templateId !== undefined) patch.templateId = args.templateId;
     await updateDoc(userDoc(uid, "issues", args.id), patch);
     return { ok: true };
@@ -1370,6 +1401,15 @@ export const firebaseApi = {
     }
 
     for (const iss of d.issues) {
+      const heading = (iss.heading ?? "").slice(0, 80);
+      const mainText = (iss.mainText ?? "").slice(0, 20000);
+      const noticeText = (iss.noticeText ?? "").slice(0, 5000);
+      const requestText = (iss.requestText ?? "").slice(0, 5000);
+      const messageText = (iss.messageText ?? "").slice(0, 2000);
+      const inlineStyles = sanitizeIssueInlineStyles(
+        (iss as { inlineStyles?: unknown }).inlineStyles,
+        { heading, mainText, noticeText, requestText, messageText },
+      );
       writes.push({
         ref: userDoc(uid, "issues", iss.id),
         data: {
@@ -1381,11 +1421,12 @@ export const firebaseApi = {
           ).slice(0, 40),
           issueLabel: (iss.issueLabel ?? "").slice(0, 40),
           publishDate: (iss.publishDate ?? "").slice(0, 40),
-          heading: (iss.heading ?? "").slice(0, 80),
-          mainText: (iss.mainText ?? "").slice(0, 20000),
-          noticeText: (iss.noticeText ?? "").slice(0, 5000),
-          requestText: (iss.requestText ?? "").slice(0, 5000),
-          messageText: (iss.messageText ?? "").slice(0, 2000),
+          heading,
+          mainText,
+          noticeText,
+          requestText,
+          messageText,
+          ...(Object.keys(inlineStyles).length > 0 ? { inlineStyles } : {}),
           templateId: iss.templateId ?? null,
           createdAt: now,
           updatedAt: now,
