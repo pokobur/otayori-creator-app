@@ -3634,7 +3634,7 @@ function TemplateTab({
                         applyEdit({ blocks: next });
                       }}
                       placeholder="見出し"
-                      className="min-w-0 flex-1 rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-sm text-[var(--text)]"
+                      className="min-w-[7rem] flex-1 rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-sm text-[var(--text)]"
                     />
                   )}
                   {b.type !== "header" && (
@@ -4005,9 +4005,9 @@ function newsletterTitleClass(title: string, cssWidth: number): string {
   }
   const landscape = cssWidth >= 760;
   if (len <= 12) return "whitespace-nowrap text-xl sm:text-2xl";
-  if (len <= (landscape ? 24 : 18)) return "whitespace-nowrap text-[17px] sm:text-xl";
-  if (len <= (landscape ? 30 : 22)) return "whitespace-nowrap text-[15px] sm:text-lg";
-  return "[text-wrap:balance] break-normal text-[15px] sm:text-lg";
+  if (len <= (landscape ? 24 : 18)) return "whitespace-nowrap text-[15px] sm:text-xl";
+  if (len <= (landscape ? 30 : 22)) return "whitespace-nowrap text-[14px] sm:text-lg";
+  return "[text-wrap:balance] break-normal text-[14px] sm:text-lg";
 }
 
 function splitParagraphs(text: string): string[] {
@@ -4097,10 +4097,18 @@ function NewsletterSheet({
             return (
               <header
                 key={b.key}
-                className="flex items-start justify-between gap-3 border-b-4 pb-3"
+                className={`flex ${
+                  !exactSize ? "flex-wrap sm:flex-nowrap " : ""
+                }items-start justify-between gap-2 sm:gap-3 border-b-4 pb-3`}
                 style={{ borderColor: theme.main }}
               >
-                <div className="min-w-0 flex-1">
+                <div
+                  className={`min-w-0 flex-1 ${
+                    !exactSize && headerTitle.length > 10
+                      ? "max-sm:flex-none max-sm:w-full"
+                      : ""
+                  }`}
+                >
                   <p
                     className={`font-display leading-tight ${
                       b.bold === undefined ? "font-black " : ""
@@ -4124,7 +4132,7 @@ function NewsletterSheet({
                     {issue.year}年{issue.month}月号
                   </p>
                 </div>
-                <div className="shrink-0 text-right text-xs leading-relaxed text-[#6f6a5e]">
+                <div className="shrink-0 max-sm:ml-auto text-right text-xs leading-relaxed text-[#6f6a5e]">
                   {fiscalAndLabel && (
                     <p className="whitespace-nowrap">{fiscalAndLabel}</p>
                   )}

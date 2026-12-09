@@ -14,7 +14,6 @@ import {
 import { httpsCallable } from "firebase/functions";
 import {
   deleteObject,
-  getBlob,
   getDownloadURL,
   ref,
   uploadBytes,
@@ -144,13 +143,11 @@ type FsBirthdayDoc = {
 const photoDataUrlCache = new Map<string, string>();
 const photoDataUrlInflight = new Map<string, Promise<string>>();
 const photoDownloadUrlCache = new Map<string, string>();
-let storageCorsBlocked = false;
 
 export function clearPhotoDataUrlCache(): void {
   photoDataUrlCache.clear();
   photoDataUrlInflight.clear();
   photoDownloadUrlCache.clear();
-  storageCorsBlocked = false;
 }
 
 function requireUid(): string {
@@ -190,23 +187,6 @@ function base64ToUint8Array(base64: string): Uint8Array {
   return bytes;
 }
 
-function blobToDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () =>
-      resolve(typeof reader.result === "string" ? reader.result : "");
-    reader.onerror = () => reject(new Error("画像の読み込みに失敗しました"));
-    reader.readAsDataURL(blob);
-  });
-}
-
-function blobToBase64(blob: Blob): Promise<string> {
-  return blobToDataUrl(blob).then((dataUrl) => {
-    const idx = dataUrl.indexOf(",");
-    return idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl;
-  });
-}
-
 async function fetchPhotoBase64ViaFn(
   storagePath: string,
 ): Promise<{ dataBase64: string; mimeType: string }> {
@@ -227,19 +207,6 @@ async function resolvePhotoDataUrl(storagePath: string): Promise<string> {
   if (existing) return existing;
 
   const promise = (async () => {
-    const objRef = ref(storage, storagePath);
-    if (!storageCorsBlocked) {
-      try {
-        const blob = await getBlob(objRef);
-        const dataUrl = await blobToDataUrl(blob);
-        if (dataUrl) {
-          photoDataUrlCache.set(storagePath, dataUrl);
-          return dataUrl;
-        }
-      } catch {
-        storageCorsBlocked = true;
-      }
-    }
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
         const res = await fetchPhotoBase64ViaFn(storagePath);
@@ -1193,15 +1160,11 @@ export const firebaseApi = {
       photoDocs.map(async (p) => {
         let dataBase64 = "";
         try {
-          const blob = await getBlob(ref(storage, p.storagePath));
-          dataBase64 = await blobToBase64(blob);
+          const dataUrl = await resolvePhotoDataUrl(p.storagePath);
+          const commaIdx = dataUrl.indexOf(",");
+          dataBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
         } catch {
-          try {
-            const res = await fetchPhotoBase64ViaFn(p.storagePath);
-            dataBase64 = res.dataBase64;
-          } catch {
-            dataBase64 = "";
-          }
+          dataBase64 = "";
         }
         return {
           id: p.id,
