@@ -188,24 +188,53 @@ export function resolvePageSpec(
   };
 }
 
+export type ExportDownloadResult = {
+  blobUrl: string;
+  filename: string;
+  size: number;
+};
+
 export async function waitForImages(root: HTMLElement): Promise<void> {
   const imgs = Array.from(root.querySelectorAll("img"));
   await Promise.all(
-    imgs.map((img) => {
-      if (img.complete) return Promise.resolve();
-      return new Promise<void>((resolve) => {
-        const done = () => resolve();
-        img.addEventListener("load", done, { once: true });
-        img.addEventListener("error", done, { once: true });
-      });
+    imgs.map(async (img) => {
+      if (!img.complete) {
+        await new Promise<void>((resolve) => {
+          const timer = window.setTimeout(resolve, 5000);
+          const done = () => {
+            window.clearTimeout(timer);
+            resolve();
+          };
+          img.addEventListener("load", done, { once: true });
+          img.addEventListener("error", done, { once: true });
+        });
+      }
+      if (typeof img.decode === "function") {
+        await img.decode().catch(() => undefined);
+      }
     }),
   );
+  if (document.fonts?.ready) {
+    await Promise.race([
+      document.fonts.ready.catch(() => undefined),
+      new Promise<void>((r) => window.setTimeout(r, 800)),
+    ]);
+  }
   await new Promise<void>((resolve) =>
     requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
   );
 }
 
-async function renderToExactPngDataUrl(
+function toReadableExportError(err: unknown): Error {
+  if (err instanceof Error && err.message) {
+    return err;
+  }
+  return new Error(
+    "書き出し画像の生成に失敗しました。もう一度お試しください。",
+  );
+}
+
+async function renderToExactCanvas(
   el: HTMLElement,
   opts: {
     cssWidth: number;
@@ -213,19 +242,43 @@ async function renderToExactPngDataUrl(
     targetWidth: number;
     targetHeight: number;
   },
-): Promise<string> {
-  const pixelRatio = Math.max(
-    opts.targetWidth / opts.cssWidth,
-    opts.targetHeight / opts.cssHeight,
+): Promise<HTMLCanvasElement> {
+  const pixelRatio = Math.min(
+    3,
+    Math.max(
+      opts.targetWidth / opts.cssWidth,
+      opts.targetHeight / opts.cssHeight,
+    ),
   );
-  const srcCanvas = await toCanvas(el, {
-    width: opts.cssWidth,
-    height: opts.cssHeight,
-    pixelRatio,
-    backgroundColor: "#ffffff",
-    cacheBust: true,
-    skipFonts: true,
-  });
+  let srcCanvas: HTMLCanvasElement | null = null;
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const candidate = await toCanvas(el, {
+        width: opts.cssWidth,
+        height: opts.cssHeight,
+        pixelRatio,
+        backgroundColor: "#ffffff",
+        cacheBust: false,
+        skipFonts: true,
+      });
+      if (candidate.width > 0 && candidate.height > 0) {
+        srcCanvas = candidate;
+        break;
+      }
+      lastError = new Error("書き出し画像のサイズが0になりました。");
+    } catch (e) {
+      lastError = e;
+    }
+    if (attempt === 0) {
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+    }
+  }
+  if (!srcCanvas) {
+    throw toReadableExportError(lastError);
+  }
 
   const outCanvas = document.createElement("canvas");
   outCanvas.width = opts.targetWidth;
@@ -237,37 +290,84 @@ async function renderToExactPngDataUrl(
   ctx2d.imageSmoothingEnabled = true;
   ctx2d.imageSmoothingQuality = "high";
   ctx2d.drawImage(srcCanvas, 0, 0, opts.targetWidth, opts.targetHeight);
-  return outCanvas.toDataURL("image/png");
+  return outCanvas;
 }
 
-function triggerDownload(url: string, filename: string): void {
+function dataUrlToBlob(dataUrl: string): Blob {
+  const commaIdx = dataUrl.indexOf(",");
+  if (commaIdx < 0) {
+    throw new Error("画像データの変換に失敗しました");
+  }
+  const meta = dataUrl.slice(0, commaIdx);
+  const b64 = dataUrl.slice(commaIdx + 1);
+  const mimeMatch = meta.match(/data:([^;]+)/);
+  const mime = mimeMatch ? mimeMatch[1] : "image/png";
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
+}
+
+function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    if (typeof canvas.toBlob === "function") {
+      canvas.toBlob((blob) => {
+        if (blob) {
+          resolve(blob);
+          return;
+        }
+        try {
+          resolve(dataUrlToBlob(canvas.toDataURL("image/png")));
+        } catch (e) {
+          reject(toReadableExportError(e));
+        }
+      }, "image/png");
+      return;
+    }
+    try {
+      resolve(dataUrlToBlob(canvas.toDataURL("image/png")));
+    } catch (e) {
+      reject(toReadableExportError(e));
+    }
+  });
+}
+
+function triggerBlobDownload(blob: Blob, filename: string): string {
+  const blobUrl = URL.createObjectURL(blob);
   const link = document.createElement("a");
-  link.href = url;
+  link.href = blobUrl;
   link.download = filename;
+  link.rel = "noopener";
+  link.style.display = "none";
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
+  return blobUrl;
 }
 
 export async function downloadNewsletterPng(
   el: HTMLElement,
   filename: string,
   spec: PageSpec,
-): Promise<void> {
-  const dataUrl = await renderToExactPngDataUrl(el, {
+): Promise<ExportDownloadResult> {
+  const outCanvas = await renderToExactCanvas(el, {
     cssWidth: spec.cssWidth,
     cssHeight: spec.cssHeight,
     targetWidth: spec.pngWidth,
     targetHeight: spec.pngHeight,
   });
-  triggerDownload(dataUrl, filename);
+  const blob = await canvasToPngBlob(outCanvas);
+  const blobUrl = triggerBlobDownload(blob, filename);
+  return { blobUrl, filename, size: blob.size };
 }
 
 export async function downloadNewsletterPdf(
   el: HTMLElement,
   filename: string,
   spec: PageSpec,
-): Promise<void> {
+): Promise<ExportDownloadResult> {
   const longSide = 2339;
   const targetWidth =
     spec.pdfWidthMm >= spec.pdfHeightMm
@@ -277,12 +377,13 @@ export async function downloadNewsletterPdf(
     spec.pdfHeightMm >= spec.pdfWidthMm
       ? longSide
       : Math.max(600, Math.round(longSide * (spec.pdfHeightMm / spec.pdfWidthMm)));
-  const dataUrl = await renderToExactPngDataUrl(el, {
+  const outCanvas = await renderToExactCanvas(el, {
     cssWidth: spec.cssWidth,
     cssHeight: spec.cssHeight,
     targetWidth,
     targetHeight,
   });
+  const dataUrl = outCanvas.toDataURL("image/png");
   const pdf = new jsPDF({
     orientation: spec.orientation,
     unit: "mm",
@@ -299,5 +400,7 @@ export async function downloadNewsletterPdf(
     undefined,
     "FAST",
   );
-  pdf.save(filename);
+  const pdfBlob = pdf.output("blob");
+  const blobUrl = triggerBlobDownload(pdfBlob, filename);
+  return { blobUrl, filename, size: pdfBlob.size };
 }

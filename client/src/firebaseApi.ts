@@ -142,11 +142,15 @@ type FsBirthdayDoc = {
 };
 
 const photoDataUrlCache = new Map<string, string>();
+const photoDataUrlInflight = new Map<string, Promise<string>>();
 const photoDownloadUrlCache = new Map<string, string>();
+let storageCorsBlocked = false;
 
 export function clearPhotoDataUrlCache(): void {
   photoDataUrlCache.clear();
+  photoDataUrlInflight.clear();
   photoDownloadUrlCache.clear();
+  storageCorsBlocked = false;
 }
 
 function requireUid(): string {
@@ -219,28 +223,46 @@ async function fetchPhotoBase64ViaFn(
 async function resolvePhotoDataUrl(storagePath: string): Promise<string> {
   const cached = photoDataUrlCache.get(storagePath);
   if (cached) return cached;
-  const objRef = ref(storage, storagePath);
-  try {
-    const blob = await getBlob(objRef);
-    const dataUrl = await blobToDataUrl(blob);
-    if (dataUrl) {
-      photoDataUrlCache.set(storagePath, dataUrl);
-      return dataUrl;
+  const existing = photoDataUrlInflight.get(storagePath);
+  if (existing) return existing;
+
+  const promise = (async () => {
+    const objRef = ref(storage, storagePath);
+    if (!storageCorsBlocked) {
+      try {
+        const blob = await getBlob(objRef);
+        const dataUrl = await blobToDataUrl(blob);
+        if (dataUrl) {
+          photoDataUrlCache.set(storagePath, dataUrl);
+          return dataUrl;
+        }
+      } catch {
+        storageCorsBlocked = true;
+      }
     }
-  } catch {
-    // Fall through to Cloud Function proxy (avoids bucket CORS requirements).
-  }
-  try {
-    const res = await fetchPhotoBase64ViaFn(storagePath);
-    if (res.dataBase64) {
-      const dataUrl = `data:${res.mimeType || "image/png"};base64,${res.dataBase64}`;
-      photoDataUrlCache.set(storagePath, dataUrl);
-      return dataUrl;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const res = await fetchPhotoBase64ViaFn(storagePath);
+        if (res.dataBase64) {
+          const dataUrl = `data:${res.mimeType || "image/png"};base64,${res.dataBase64}`;
+          photoDataUrlCache.set(storagePath, dataUrl);
+          return dataUrl;
+        }
+      } catch {
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 600));
+        }
+      }
     }
-  } catch {
-    // Fall back to download URL as last resort.
-  }
-  return getDownloadURL(objRef);
+    throw new Error(
+      "書き出し用の写真データを取得できませんでした。通信状態を確認してもう一度お試しください。",
+    );
+  })().finally(() => {
+    photoDataUrlInflight.delete(storagePath);
+  });
+
+  photoDataUrlInflight.set(storagePath, promise);
+  return promise;
 }
 
 async function resolvePhotoCdnUrls(
@@ -294,6 +316,33 @@ function normalizePreset(raw: string): Template["pagePreset"] {
     : "a4-portrait";
 }
 
+function sanitizeBlocks(blocks: Block[]): Block[] {
+  return blocks.slice(0, 20).map((b) => {
+    const clean: Block = {
+      key: String(b.key || ""),
+      type: b.type,
+      heading: typeof b.heading === "string" ? b.heading : "",
+      width: b.width === "half" ? "half" : "full",
+    };
+    if (typeof b.footerText === "string") {
+      clean.footerText = b.footerText;
+    }
+    if (typeof b.fontSize === "number" && Number.isFinite(b.fontSize)) {
+      clean.fontSize = Math.round(Math.max(10, Math.min(36, b.fontSize)));
+    }
+    if (
+      typeof b.textColor === "string" &&
+      /^#[0-9a-fA-F]{6}$/.test(b.textColor.trim())
+    ) {
+      clean.textColor = b.textColor.trim().toLowerCase();
+    }
+    if (typeof b.bold === "boolean") {
+      clean.bold = b.bold;
+    }
+    return clean;
+  });
+}
+
 function toTemplate(d: FsTemplateDoc): Template {
   return {
     id: d.id,
@@ -304,7 +353,7 @@ function toTemplate(d: FsTemplateDoc): Template {
     pagePreset: normalizePreset(d.pagePreset),
     customWidthMm: d.customWidthMm || 210,
     customHeightMm: d.customHeightMm || 297,
-    blocks: Array.isArray(d.blocks) ? d.blocks : [],
+    blocks: Array.isArray(d.blocks) ? sanitizeBlocks(d.blocks) : [],
   };
 }
 
@@ -940,7 +989,7 @@ export const firebaseApi = {
       pagePreset: args.pagePreset ?? "a4-portrait",
       customWidthMm: args.customWidthMm ?? 210,
       customHeightMm: args.customHeightMm ?? 297,
-      blocks: args.blocks.slice(0, 20),
+      blocks: sanitizeBlocks(args.blocks),
       createdAt: now,
       updatedAt: now,
     };
@@ -968,7 +1017,7 @@ export const firebaseApi = {
     if (args.pagePreset !== undefined) patch.pagePreset = args.pagePreset;
     if (args.customWidthMm !== undefined) patch.customWidthMm = args.customWidthMm;
     if (args.customHeightMm !== undefined) patch.customHeightMm = args.customHeightMm;
-    if (args.blocks !== undefined) patch.blocks = args.blocks.slice(0, 20);
+    if (args.blocks !== undefined) patch.blocks = sanitizeBlocks(args.blocks);
     await updateDoc(userDoc(uid, "templates", args.id), patch);
     return { ok: true };
   },
@@ -1337,7 +1386,7 @@ export const firebaseApi = {
           pagePreset: normalizePreset(t.pagePreset ?? "a4-portrait"),
           customWidthMm: t.customWidthMm ?? 210,
           customHeightMm: t.customHeightMm ?? 297,
-          blocks: (t.blocks ?? []).slice(0, 20),
+          blocks: sanitizeBlocks(t.blocks ?? []),
           createdAt: now,
           updatedAt: now,
         },

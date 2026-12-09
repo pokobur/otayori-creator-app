@@ -6,6 +6,7 @@ import {
 ArrowDown,
 ArrowLeft,
 ArrowUp,
+Bold,
 Cake,
 CalendarDays,
 CheckCircle2,
@@ -26,11 +27,13 @@ NotebookPen,
 Pencil,
 Plus,
 Printer,
+RotateCcw,
 Search,
 Settings,
 Sparkles,
 Star,
 Trash2,
+Type,
 X,
 } from "lucide-react";
 import { api } from "./api";
@@ -40,6 +43,7 @@ import {
   PAGE_PRESET_OPTIONS,
   resolvePageSpec,
   waitForImages,
+  type ExportDownloadResult,
   type Orientation,
   type PagePreset,
 } from "./exportSheet";
@@ -2732,6 +2736,59 @@ function defaultBlocksForOrientation(orientation: Orientation): Block[] {
   ];
 }
 
+const BLOCK_COLOR_PALETTE: { hex: string; label: string }[] = [
+  { hex: "#26241f", label: "黒" },
+  { hex: "#4b5563", label: "グレー" },
+  { hex: "#2f6f44", label: "深緑" },
+  { hex: "#1d5fa7", label: "青" },
+  { hex: "#c2410c", label: "オレンジ" },
+  { hex: "#be185d", label: "ピンク" },
+  { hex: "#b91c1c", label: "赤" },
+  { hex: "#6d28d9", label: "むらさき" },
+];
+
+const BODY_SIZE_PRESETS: { label: string; px: number }[] = [
+  { label: "小", px: 11 },
+  { label: "中", px: 13 },
+  { label: "大", px: 16 },
+  { label: "特大", px: 20 },
+];
+
+const HEADER_SIZE_PRESETS: { label: string; px: number }[] = [
+  { label: "小", px: 16 },
+  { label: "中", px: 20 },
+  { label: "大", px: 24 },
+  { label: "特大", px: 28 },
+];
+
+function isDefaultBoldBlock(type: Block["type"]): boolean {
+  return type === "notice" || type === "header";
+}
+
+function hasBlockStyle(b: Block): boolean {
+  return (
+    b.fontSize !== undefined ||
+    b.textColor !== undefined ||
+    b.bold !== undefined
+  );
+}
+
+function blockTextStyle(b: Block): React.CSSProperties | undefined {
+  const style: React.CSSProperties = {};
+  if (b.fontSize !== undefined) {
+    style.fontSize = `${b.fontSize}px`;
+  }
+  if (b.textColor !== undefined) {
+    style.color = b.textColor;
+  }
+  if (b.bold === true) {
+    style.fontWeight = 700;
+  } else if (b.bold === false) {
+    style.fontWeight = 400;
+  }
+  return Object.keys(style).length > 0 ? style : undefined;
+}
+
 function TemplateTab({
   issue,
   issues,
@@ -2770,6 +2827,7 @@ function TemplateTab({
 
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [overIndex, setOverIndex] = useState<number | null>(null);
+  const [openStyleKey, setOpenStyleKey] = useState<string | null>(null);
   const blockItemRefs = useRef<Map<string, HTMLLIElement>>(new Map());
   const dragStateRef = useRef<{ dragIdx: number | null; overIdx: number | null }>({
     dragIdx: null,
@@ -2987,6 +3045,7 @@ function TemplateTab({
     }
     setDragIndex(null);
     setOverIndex(null);
+    setOpenStyleKey(null);
     dragStateRef.current = { dragIdx: null, overIdx: null };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected?.id]);
@@ -3096,6 +3155,42 @@ function TemplateTab({
   const setWidth = (index: number, width: Block["width"]) => {
     applyEdit({
       blocks: blocks.map((x, xi) => (xi === index ? { ...x, width } : x)),
+    });
+  };
+
+  const updateBlockStyle = (
+    index: number,
+    patch: Partial<Pick<Block, "fontSize" | "textColor" | "bold">>,
+  ) => {
+    applyEdit({
+      blocks: blocks.map((x, xi) => {
+        if (xi !== index) return x;
+        const next: Block = { ...x };
+        if ("fontSize" in patch) {
+          if (patch.fontSize === undefined) {
+            delete next.fontSize;
+          } else {
+            next.fontSize = Math.round(
+              Math.max(10, Math.min(36, patch.fontSize)),
+            );
+          }
+        }
+        if ("textColor" in patch) {
+          if (patch.textColor === undefined) {
+            delete next.textColor;
+          } else {
+            next.textColor = patch.textColor;
+          }
+        }
+        if ("bold" in patch) {
+          if (patch.bold === undefined) {
+            delete next.bold;
+          } else {
+            next.bold = patch.bold;
+          }
+        }
+        return next;
+      }),
     });
   };
 
@@ -3576,7 +3671,29 @@ function TemplateTab({
                       </button>
                     </div>
                   )}
-                  <div className="flex shrink-0 gap-1">
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      aria-expanded={openStyleKey === b.key}
+                      aria-label={`${BLOCK_LABELS[b.type]}の文字スタイル`}
+                      onClick={() =>
+                        setOpenStyleKey((cur) => (cur === b.key ? null : b.key))
+                      }
+                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-bold ${
+                        openStyleKey === b.key || hasBlockStyle(b)
+                          ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                          : "border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"
+                      }`}
+                    >
+                      <Type size={13} />
+                      文字
+                      {b.textColor && (
+                        <span
+                          className="inline-block h-2.5 w-2.5 rounded-full border border-black/20"
+                          style={{ backgroundColor: b.textColor }}
+                        />
+                      )}
+                    </button>
                     <button
                       type="button"
                       aria-label="ブロックを上へ"
@@ -3608,6 +3725,178 @@ function TemplateTab({
                       <Trash2 size={16} />
                     </button>
                   </div>
+                  {openStyleKey === b.key && (() => {
+                    const sizePresets =
+                      b.type === "header"
+                        ? HEADER_SIZE_PRESETS
+                        : BODY_SIZE_PRESETS;
+                    const defaultBold = isDefaultBoldBlock(b.type);
+                    const effectiveBold =
+                      b.bold !== undefined ? b.bold : defaultBold;
+                    const styled = hasBlockStyle(b);
+                    return (
+                      <div className="mt-1 flex w-full flex-col gap-2.5 border-t border-[var(--border)] pt-2.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="w-16 shrink-0 text-xs font-bold text-[var(--dim)]">
+                            文字サイズ
+                          </span>
+                          <button
+                            type="button"
+                            aria-pressed={b.fontSize === undefined}
+                            onClick={() =>
+                              updateBlockStyle(i, { fontSize: undefined })
+                            }
+                            className={`rounded-full border px-2.5 py-1 text-xs font-bold ${
+                              b.fontSize === undefined
+                                ? "border-[var(--accent)] bg-[var(--accent)] text-white"
+                                : "border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
+                            }`}
+                          >
+                            標準
+                          </button>
+                          {sizePresets.map((preset) => (
+                            <button
+                              key={preset.label}
+                              type="button"
+                              aria-pressed={b.fontSize === preset.px}
+                              onClick={() =>
+                                updateBlockStyle(i, { fontSize: preset.px })
+                              }
+                              className={`rounded-full border px-2.5 py-1 text-xs font-bold ${
+                                b.fontSize === preset.px
+                                  ? "border-[var(--accent)] bg-[var(--accent)] text-white"
+                                  : "border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
+                              }`}
+                            >
+                              {preset.label}({preset.px})
+                            </button>
+                          ))}
+                          <label className="inline-flex items-center gap-1 text-xs text-[var(--dim)]">
+                            <input
+                              type="number"
+                              min={10}
+                              max={36}
+                              step={1}
+                              aria-label={`${BLOCK_LABELS[b.type]}の文字サイズ(px)`}
+                              value={b.fontSize ?? ""}
+                              placeholder="標準"
+                              onChange={(e) => {
+                                const raw = e.target.value.trim();
+                                if (!raw) {
+                                  updateBlockStyle(i, { fontSize: undefined });
+                                  return;
+                                }
+                                const num = Number(raw);
+                                if (Number.isFinite(num)) {
+                                  updateBlockStyle(i, { fontSize: num });
+                                }
+                              }}
+                              className="w-16 rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text)]"
+                            />
+                            <span>px</span>
+                          </label>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="w-16 shrink-0 text-xs font-bold text-[var(--dim)]">
+                            文字の色
+                          </span>
+                          <button
+                            type="button"
+                            aria-pressed={b.textColor === undefined}
+                            onClick={() =>
+                              updateBlockStyle(i, { textColor: undefined })
+                            }
+                            className={`rounded-full border px-2.5 py-1 text-xs font-bold ${
+                              b.textColor === undefined
+                                ? "border-[var(--accent)] bg-[var(--accent)] text-white"
+                                : "border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
+                            }`}
+                          >
+                            標準
+                          </button>
+                          {BLOCK_COLOR_PALETTE.map((c) => (
+                            <button
+                              key={c.hex}
+                              type="button"
+                              aria-label={`${BLOCK_LABELS[b.type]}の色 ${c.label}`}
+                              aria-pressed={b.textColor === c.hex}
+                              title={c.label}
+                              onClick={() =>
+                                updateBlockStyle(i, { textColor: c.hex })
+                              }
+                              className={`h-7 w-7 rounded-full border-2 transition ${
+                                b.textColor === c.hex
+                                  ? "scale-110 border-[var(--text)] ring-2 ring-[var(--accent)]/40"
+                                  : "border-white shadow-sm"
+                              }`}
+                              style={{ backgroundColor: c.hex }}
+                            />
+                          ))}
+                          <label className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text)]">
+                            <input
+                              type="color"
+                              aria-label={`${BLOCK_LABELS[b.type]}の文字色を自由に指定`}
+                              value={b.textColor ?? "#26241f"}
+                              onChange={(e) =>
+                                updateBlockStyle(i, {
+                                  textColor: e.target.value.toLowerCase(),
+                                })
+                              }
+                              className="h-5 w-6 cursor-pointer border-0 bg-transparent p-0"
+                            />
+                            <span>自由指定</span>
+                          </label>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <span className="w-16 shrink-0 text-xs font-bold text-[var(--dim)]">
+                              太字
+                            </span>
+                            <button
+                              type="button"
+                              aria-pressed={effectiveBold}
+                              aria-label={`${BLOCK_LABELS[b.type]}の太字`}
+                              onClick={() => {
+                                const nextBold = !effectiveBold;
+                                updateBlockStyle(i, {
+                                  bold:
+                                    nextBold === defaultBold
+                                      ? undefined
+                                      : nextBold,
+                                });
+                              }}
+                              className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-bold ${
+                                effectiveBold
+                                  ? "border-[var(--accent)] bg-[var(--accent)] text-white"
+                                  : "border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
+                              }`}
+                            >
+                              <Bold size={13} />
+                              {effectiveBold ? "太字オン" : "太字オフ"}
+                            </button>
+                          </div>
+                          {styled && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateBlockStyle(i, {
+                                  fontSize: undefined,
+                                  textColor: undefined,
+                                  bold: undefined,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs font-bold text-[var(--dim)]"
+                            >
+                              <RotateCcw size={12} />
+                              スタイルを標準に戻す
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
                   {b.type === "footer" && (
                     <div className="mt-1 flex w-full flex-col gap-1.5 border-t border-[var(--border)] pt-2">
                       <label className="flex flex-col gap-1 text-xs font-bold text-[var(--dim)]">
@@ -3766,21 +4055,45 @@ function NewsletterSheet({
   const requestParagraphs = splitParagraphs(issue.requestText);
   const messageParagraphs = splitParagraphs(issue.messageText);
 
-  const headingStyle = (text: string) => (
-    <h3
-      className="font-display mb-2 flex items-center gap-1.5 text-[15px] font-bold"
-      style={{ color: theme.main }}
-    >
-      <Star size={15} fill={theme.main} strokeWidth={0} />
-      {text}
-    </h3>
-  );
+  const headingStyle = (text: string, block?: Block) => {
+    const color = block?.textColor ?? theme.main;
+    const style: React.CSSProperties = { color };
+    if (block?.fontSize !== undefined) {
+      style.fontSize = `${Math.max(13, Math.round(block.fontSize + 2))}px`;
+    }
+    if (block?.bold === false) {
+      style.fontWeight = 500;
+    }
+    return (
+      <h3
+        className={`font-display mb-2 flex items-center gap-1.5 ${
+          block?.fontSize !== undefined ? "" : "text-[15px]"
+        } ${block?.bold === false ? "" : "font-bold"}`}
+        style={style}
+      >
+        <Star size={15} fill={color} strokeWidth={0} />
+        {text}
+      </h3>
+    );
+  };
 
   const renderBlock = (b: Block, inHalfRow = false) => {
           if (b.type === "header") {
             const fiscalAndLabel = [issue.fiscalYear, issue.issueLabel]
               .filter(Boolean)
               .join(" ");
+            const headerTitleStyle: React.CSSProperties = {};
+            if (b.fontSize !== undefined) {
+              headerTitleStyle.fontSize = `${b.fontSize}px`;
+            }
+            if (b.textColor !== undefined) {
+              headerTitleStyle.color = b.textColor;
+            }
+            if (b.bold === true) {
+              headerTitleStyle.fontWeight = 900;
+            } else if (b.bold === false) {
+              headerTitleStyle.fontWeight = 500;
+            }
             return (
               <header
                 key={b.key}
@@ -3789,7 +4102,18 @@ function NewsletterSheet({
               >
                 <div className="min-w-0 flex-1">
                   <p
-                    className={`font-display font-black leading-tight ${newsletterTitleClass(headerTitle, spec.cssWidth)}`}
+                    className={`font-display leading-tight ${
+                      b.bold === undefined ? "font-black " : ""
+                    }${
+                      b.fontSize !== undefined
+                        ? "[text-wrap:balance] break-normal"
+                        : newsletterTitleClass(headerTitle, spec.cssWidth)
+                    }`}
+                    style={
+                      Object.keys(headerTitleStyle).length > 0
+                        ? headerTitleStyle
+                        : undefined
+                    }
                   >
                     {headerTitle}
                   </p>
@@ -3811,14 +4135,19 @@ function NewsletterSheet({
               </header>
             );
           }
+          const bodyStyle = blockTextStyle(b);
           if (b.type === "main") {
             return (
               <section key={b.key}>
-                {headingStyle(issue.heading || b.heading || "今月の様子")}
+                {headingStyle(issue.heading || b.heading || "今月の様子", b)}
                 {paragraphs.length > 0 ? (
                   <div className="flex flex-col gap-2">
                     {paragraphs.map((p, i) => (
-                      <p key={i} className="text-[13px] leading-relaxed">
+                      <p
+                        key={i}
+                        className={`leading-relaxed ${b.fontSize === undefined ? "text-[13px]" : ""}`}
+                        style={bodyStyle}
+                      >
                         {p}
                       </p>
                     ))}
@@ -3840,7 +4169,7 @@ function NewsletterSheet({
                 : "grid-cols-3";
             return (
               <section key={b.key}>
-                {headingStyle(b.heading || "写真")}
+                {headingStyle(b.heading || "写真", b)}
                 {photos.length > 0 ? (
                   <div className={`grid ${photoGridCols} gap-2`}>
                     {photos.map((p) => (
@@ -3848,14 +4177,16 @@ function NewsletterSheet({
                         <img
                           src={p.url}
                           alt={p.caption || "活動の写真"}
-                          loading={exactSize ? undefined : "lazy"}
-                          decoding="async"
+                          loading={exactSize ? "eager" : "lazy"}
+                          decoding={exactSize ? "sync" : "async"}
                           className="aspect-[4/3] w-full rounded object-cover"
                         />
                         {p.caption && (
                           <figcaption
-                            className="mt-0.5 px-1 py-0.5 text-center text-[11px] font-bold"
-                            style={{ backgroundColor: "#fdf3c4" }}
+                            className={`mt-0.5 px-1 py-0.5 text-center ${
+                              b.fontSize === undefined ? "text-[11px] " : ""
+                            }${b.bold === false ? "" : "font-bold"}`}
+                            style={{ backgroundColor: "#fdf3c4", ...bodyStyle }}
                           >
                             {p.caption}
                           </figcaption>
@@ -3878,12 +4209,19 @@ function NewsletterSheet({
                 className="rounded p-3"
                 style={{ backgroundColor: theme.soft }}
               >
-                {headingStyle(b.heading || "予定")}
+                {headingStyle(b.heading || "予定", b)}
                 {events.length > 0 ? (
                   <ul className="flex flex-col gap-1">
                     {events.map((ev) => (
-                      <li key={ev.id} className="flex gap-2 text-[13px]">
-                        <span className="shrink-0 font-bold" style={{ color: theme.main }}>
+                      <li
+                        key={ev.id}
+                        className={`flex gap-2 ${b.fontSize === undefined ? "text-[13px]" : ""}`}
+                        style={bodyStyle}
+                      >
+                        <span
+                          className="shrink-0 font-bold"
+                          style={{ color: b.textColor ?? theme.main }}
+                        >
                           {formatEventDate(ev.date)}
                         </span>
                         <span>{ev.title}</span>
@@ -3905,11 +4243,17 @@ function NewsletterSheet({
                 className="rounded border-2 p-3"
                 style={{ borderColor: theme.main }}
               >
-                {headingStyle(b.heading || "お知らせ")}
+                {headingStyle(b.heading || "お知らせ", b)}
                 {noticeParagraphs.length > 0 ? (
                   <div className="flex flex-col gap-1.5">
                     {noticeParagraphs.map((p, i) => (
-                      <p key={i} className="text-[13px] font-bold leading-relaxed">
+                      <p
+                        key={i}
+                        className={`leading-relaxed ${
+                          b.fontSize === undefined ? "text-[13px] " : ""
+                        }${b.bold === undefined ? "font-bold" : ""}`}
+                        style={bodyStyle}
+                      >
                         {p}
                       </p>
                     ))}
@@ -3929,11 +4273,15 @@ function NewsletterSheet({
                 className="rounded p-3"
                 style={{ backgroundColor: theme.soft }}
               >
-                {headingStyle(b.heading || "お願い・持ち物")}
+                {headingStyle(b.heading || "お願い・持ち物", b)}
                 {requestParagraphs.length > 0 ? (
                   <div className="flex flex-col gap-1.5">
                     {requestParagraphs.map((p, i) => (
-                      <p key={i} className="text-[13px] leading-relaxed">
+                      <p
+                        key={i}
+                        className={`leading-relaxed ${b.fontSize === undefined ? "text-[13px]" : ""}`}
+                        style={bodyStyle}
+                      >
                         {p}
                       </p>
                     ))}
@@ -3949,11 +4297,15 @@ function NewsletterSheet({
           if (b.type === "message") {
             return (
               <section key={b.key}>
-                {headingStyle(b.heading || "ひとこと")}
+                {headingStyle(b.heading || "ひとこと", b)}
                 {messageParagraphs.length > 0 ? (
                   <div className="flex flex-col gap-1.5">
                     {messageParagraphs.map((p, i) => (
-                      <p key={i} className="text-[13px] leading-relaxed">
+                      <p
+                        key={i}
+                        className={`leading-relaxed ${b.fontSize === undefined ? "text-[13px]" : ""}`}
+                        style={bodyStyle}
+                      >
                         {p}
                       </p>
                     ))}
@@ -3969,17 +4321,59 @@ function NewsletterSheet({
           if (b.type === "footer") {
             const effectiveContact =
               b.footerText !== undefined ? b.footerText : contactText;
+            const footerNameStyle: React.CSSProperties = {};
+            if (b.fontSize !== undefined) {
+              footerNameStyle.fontSize = `${b.fontSize + 2}px`;
+            }
+            if (b.textColor !== undefined) {
+              footerNameStyle.color = b.textColor;
+            }
+            if (b.bold === false) {
+              footerNameStyle.fontWeight = 500;
+            } else if (b.bold === true) {
+              footerNameStyle.fontWeight = 700;
+            }
+            const footerContactStyle: React.CSSProperties = {};
+            if (b.fontSize !== undefined) {
+              footerContactStyle.fontSize = `${b.fontSize}px`;
+            }
+            if (b.textColor !== undefined) {
+              footerContactStyle.color = b.textColor;
+            }
+            if (b.bold === true) {
+              footerContactStyle.fontWeight = 700;
+            } else if (b.bold === false) {
+              footerContactStyle.fontWeight = 400;
+            }
             return (
               <footer
                 key={b.key}
                 className="mt-auto border-t-2 pt-2 text-center"
                 style={{ borderColor: theme.main }}
               >
-                <p className="font-display text-[13px] font-bold">
+                <p
+                  className={`font-display ${
+                    b.fontSize === undefined ? "text-[13px] " : ""
+                  }${b.bold === false ? "" : "font-bold"}`}
+                  style={
+                    Object.keys(footerNameStyle).length > 0
+                      ? footerNameStyle
+                      : undefined
+                  }
+                >
                   {facilityName || "（施設名は「設定」画面で登録できます）"}
                 </p>
                 {effectiveContact ? (
-                  <p className="whitespace-pre-wrap text-[11px] leading-relaxed text-[#6f6a5e]">
+                  <p
+                    className={`whitespace-pre-wrap leading-relaxed ${
+                      b.fontSize === undefined ? "text-[11px] " : ""
+                    }${b.textColor === undefined ? "text-[#6f6a5e]" : ""}`}
+                    style={
+                      Object.keys(footerContactStyle).length > 0
+                        ? footerContactStyle
+                        : undefined
+                    }
+                  >
                     {effectiveContact}
                   </p>
                 ) : (
@@ -3996,11 +4390,15 @@ function NewsletterSheet({
               className="rounded p-3"
               style={{ backgroundColor: theme.soft }}
             >
-              {headingStyle(b.heading || "お誕生日")}
+              {headingStyle(b.heading || "お誕生日", b)}
               {monthBirthdays.length > 0 ? (
                 <ul className="flex flex-col gap-1">
                   {monthBirthdays.map((bd) => (
-                    <li key={bd.id} className="text-[13px]">
+                    <li
+                      key={bd.id}
+                      className={b.fontSize === undefined ? "text-[13px]" : undefined}
+                      style={bodyStyle}
+                    >
                       {bd.month}月{bd.day}日　{bd.name}さん
                     </li>
                   ))}
@@ -4095,7 +4493,18 @@ function PreviewTab({
   const [exporting, setExporting] = useState<"pdf" | "png" | null>(null);
   const [exportPhotos, setExportPhotos] = useState<Photo[] | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
+  const [lastExport, setLastExport] = useState<ExportDownloadResult | null>(null);
+  const lastBlobUrlRef = useRef<string | null>(null);
   const exportRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    return () => {
+      if (lastBlobUrlRef.current) {
+        URL.revokeObjectURL(lastBlobUrlRef.current);
+        lastBlobUrlRef.current = null;
+      }
+    };
+  }, []);
   const savedTemplate =
     templates.find((t) => t.id === issue.templateId) ?? templates[0] ?? null;
   const template: Template | null = templateDraft
@@ -4146,6 +4555,14 @@ function PreviewTab({
 
   const photosRef = useRef<Photo[]>([]);
   photosRef.current = photos.data?.photos ?? [];
+
+  useEffect(() => {
+    if (!usePhotos) return;
+    const list = photos.data?.photos ?? [];
+    if (list.length === 0) return;
+    void api.resolvePhotosForExport(list).catch(() => undefined);
+  }, [usePhotos, photos.data?.photos]);
+
   const exportMetaRef = useRef({
     spec,
     usePhotos,
@@ -4178,15 +4595,23 @@ function PreviewTab({
         if (!el) throw new Error("書き出し用のプレビューを生成できませんでした");
         await waitForImages(el);
         const baseName = `おたより_${meta.year}年${meta.month}月号`;
-        if (exporting === "pdf") {
-          await downloadNewsletterPdf(el, `${baseName}.pdf`, meta.spec);
-        } else {
-          await downloadNewsletterPng(el, `${baseName}.png`, meta.spec);
+        const result =
+          exporting === "pdf"
+            ? await downloadNewsletterPdf(el, `${baseName}.pdf`, meta.spec)
+            : await downloadNewsletterPng(el, `${baseName}.png`, meta.spec);
+        if (cancelled) {
+          URL.revokeObjectURL(result.blobUrl);
+          return;
         }
+        if (lastBlobUrlRef.current && lastBlobUrlRef.current !== result.blobUrl) {
+          URL.revokeObjectURL(lastBlobUrlRef.current);
+        }
+        lastBlobUrlRef.current = result.blobUrl;
+        setLastExport(result);
       } catch (e) {
         if (!cancelled) {
           setExportError(
-            e instanceof Error
+            e instanceof Error && e.message
               ? e.message
               : "ファイルを書き出せませんでした。もう一度お試しください。",
           );
@@ -4221,7 +4646,7 @@ function PreviewTab({
       <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
-          disabled={exporting !== null}
+          disabled={exporting !== null || (usePhotos && photos.isLoading)}
           onClick={() => {
             setExportError(null);
             setExporting("pdf");
@@ -4235,7 +4660,7 @@ function PreviewTab({
         </button>
         <button
           type="button"
-          disabled={exporting !== null}
+          disabled={exporting !== null || (usePhotos && photos.isLoading)}
           onClick={() => {
             setExportError(null);
             setExporting("png");
@@ -4255,6 +4680,22 @@ function PreviewTab({
           <Printer size={16} /> 印刷する
         </button>
       </div>
+      {lastExport && (
+        <p
+          role="status"
+          className="rounded-[var(--radius)] bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--text)]"
+        >
+          「{lastExport.filename}」を作成しました（自動で保存されない場合は{" "}
+          <a
+            href={lastExport.blobUrl}
+            download={lastExport.filename}
+            className="font-bold text-[var(--accent)] underline"
+          >
+            こちらから保存
+          </a>
+          ）
+        </p>
+      )}
       <ErrorNote message={exportError} />
       <p className="text-sm text-[var(--dim)]">
         出力について：テンプレートで選んだ向き・サイズ（{spec.label}）に合わせて PDF または PNG としてファイルに保存できます。

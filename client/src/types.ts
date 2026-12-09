@@ -44,6 +44,9 @@ export type Block = {
   heading: string;
   footerText?: string;
   width: "full" | "half";
+  fontSize?: number;
+  textColor?: string;
+  bold?: boolean;
 };
 
 export const DEFAULT_BLOCKS: Block[] = [
