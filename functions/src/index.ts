@@ -6,6 +6,7 @@ import { defineSecret } from "firebase-functions/params";
 import { logger, setGlobalOptions } from "firebase-functions/v2";
 import { HttpsError, onCall } from "firebase-functions/v2/https";
 import { z } from "zod";
+import { requireActiveBilling } from "./billing.js";
 
 initializeApp();
 setGlobalOptions({ region: "asia-northeast1" });
@@ -556,6 +557,12 @@ export const testAiConnection = onCall(
   { secrets: [AI_KEY_ENCRYPTION_SECRET], cors: true, timeoutSeconds: 60 },
   async (request) => {
     const uid = requireUid(request.auth);
+    await requireActiveBilling(
+      uid,
+      typeof request.auth?.token?.email === "string"
+        ? request.auth.token.email
+        : undefined,
+    );
     try {
       const cfg = await loadAiConfig(uid);
       if (!cfg.hasKey) {
@@ -606,6 +613,12 @@ export const suggestPhotoCaptionAi = onCall(
   { secrets: [AI_KEY_ENCRYPTION_SECRET], cors: true, timeoutSeconds: 120 },
   async (request) => {
     const uid = requireUid(request.auth);
+    await requireActiveBilling(
+      uid,
+      typeof request.auth?.token?.email === "string"
+        ? request.auth.token.email
+        : undefined,
+    );
     const parsed = z
       .object({ photoId: z.number().int().positive() })
       .safeParse(request.data ?? {});
@@ -717,6 +730,12 @@ export const buildAiDraft = onCall(
   { secrets: [AI_KEY_ENCRYPTION_SECRET], cors: true, timeoutSeconds: 120 },
   async (request) => {
     const uid = requireUid(request.auth);
+    await requireActiveBilling(
+      uid,
+      typeof request.auth?.token?.email === "string"
+        ? request.auth.token.email
+        : undefined,
+    );
     const parsed = z
       .object({ issueId: z.number().int().positive() })
       .safeParse(request.data ?? {});
@@ -1052,3 +1071,11 @@ export const getPhotoBase64 = onCall({ cors: true }, async (request) => {
     mimeType: String(meta.contentType || "image/png"),
   };
 });
+
+export {
+  createBillingPortalSession,
+  createCheckoutSession,
+  ensureBillingAccount,
+  sendTrialReminderEmails,
+  stripeWebhook,
+} from "./billing.js";

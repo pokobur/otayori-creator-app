@@ -3,6 +3,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { AuthGate } from "./AuthGate";
+import { BillingGate } from "./BillingGate";
 import { spaceQueryClient } from "./sdk";
 import "./theme.css";
 
@@ -17,7 +18,20 @@ createRoot(rootEl).render(
       <div className="hatch-space-root" data-hatch-space-root>
         <AuthGate>
           {(user, onLogout) => (
-            <App userEmail={user.email ?? ""} onLogout={onLogout} />
+            <BillingGate
+              userUid={user.uid}
+              userEmail={user.email ?? ""}
+              onLogout={onLogout}
+            >
+              {(billing, billingActions) => (
+                <App
+                  userEmail={user.email ?? ""}
+                  onLogout={onLogout}
+                  billing={billing}
+                  billingActions={billingActions}
+                />
+              )}
+            </BillingGate>
           )}
         </AuthGate>
       </div>

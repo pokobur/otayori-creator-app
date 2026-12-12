@@ -100,8 +100,24 @@ service cloud.firestore {
     //   - day: int (1..31)
     //   - createdAt: int (>= 0, immutable)
     //
+    // Collection: /users/{uid}/billing/{docId}
+    // Document ID: 'main' (written exclusively by Cloud Functions Admin SDK)
+    //   - Read-only for owner (isOwner(uid)); all client writes denied.
+    //
+    // Collection: /config/{docId}
+    //   - Admin SDK & Firebase Console only (e.g., config/billing exemptUids);
+    //     all client reads and writes denied.
+    //
     // Collection: /private_ai_secrets/{docId}
     //   - Admin SDK / Cloud Functions only; completely denied to client SDKs.
+    //
+    // Collection: /stripe_webhook_events/{eventId}
+    //   - Admin SDK only; stores processed Stripe webhook event IDs for
+    //     idempotency; completely denied to client SDKs.
+    //
+    // Collection: /billing_mail_queue/{docId}
+    //   - Admin SDK only; stores scheduled trial reminder email logs/queue;
+    //     completely denied to client SDKs.
     //
     // ===============================================================
 
@@ -459,10 +475,30 @@ service cloud.firestore {
           && isValidBirthday(request.resource.data)
           && areImmutableFieldsUnchanged(['id', 'createdAt']);
       }
+
+      match /billing/{docId} {
+        allow read: if isOwner(uid);
+        allow write: if false;
+      }
+    }
+
+    // Admin SDK & Firebase Console only; protects config/billing (exemptUids) from client access.
+    match /config/{docId} {
+      allow read, write: if false;
     }
 
     // Cloud Functions / Admin SDK only; inaccessible from client SDKs.
     match /private_ai_secrets/{docId} {
+      allow read, write: if false;
+    }
+
+    // Admin SDK only; stores processed Stripe webhook event IDs for idempotency.
+    match /stripe_webhook_events/{eventId} {
+      allow read, write: if false;
+    }
+
+    // Admin SDK only; stores scheduled trial reminder email logs/queue.
+    match /billing_mail_queue/{docId} {
       allow read, write: if false;
     }
 

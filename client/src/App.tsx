@@ -37,6 +37,11 @@ Type,
 X,
 } from "lucide-react";
 import { api } from "./api";
+import {
+  BillingBanner,
+  BillingSettingsSection,
+  type BillingActions,
+} from "./BillingGate";
 import { RichTextEditor } from "./RichTextEditor";
 import {
   buildRichRuns,
@@ -60,6 +65,7 @@ import {
 } from "./exportSheet";
 import type {
   BackupPayload,
+  BillingSummary,
   Birthday,
   Block,
   CaptionSuggestion,
@@ -2206,12 +2212,16 @@ function SettingsTab({
   usePhotos,
   userEmail,
   onLogout,
+  billing,
+  billingActions,
 }: {
   facilityName: string;
   contactText: string;
   usePhotos: boolean;
   userEmail?: string;
   onLogout?: () => Promise<void> | void;
+  billing?: BillingSummary;
+  billingActions?: BillingActions;
 }) {
   const queryClient = useQueryClient();
   const [facility, setFacility] = useState(facilityName);
@@ -2394,6 +2404,9 @@ function SettingsTab({
       </section>
 
       <AiSettingsSection />
+      {billing && billingActions && (
+        <BillingSettingsSection billing={billing} actions={billingActions} />
+      )}
       <BackupSection />
     </div>
   );
@@ -5097,9 +5110,13 @@ const TABS: { key: TabKey; label: string; icon: typeof NotebookPen }[] = [
 export function App({
   userEmail = "",
   onLogout,
+  billing,
+  billingActions,
 }: {
   userEmail?: string;
   onLogout?: () => Promise<void> | void;
+  billing?: BillingSummary;
+  billingActions?: BillingActions;
 }) {
   const queryClient = useQueryClient();
   const [page, setPage] = useState<PageKey>("home");
@@ -5273,12 +5290,27 @@ export function App({
 
         {/* Main */}
         <main className="min-w-0 flex-1 px-3 pb-24 pt-4 sm:px-5 lg:pb-12 lg:pt-5">
+          {billing && billingActions && (
+            <BillingBanner
+              billing={billing}
+              busyAction={billingActions.busyAction}
+              onOpenPortal={() => void billingActions.openPortal()}
+              onGoBillingSettings={() => {
+                setPage("settings");
+                window.setTimeout(() => {
+                  document
+                    .getElementById("billing-settings")
+                    ?.scrollIntoView({ behavior: "smooth" });
+                }, 60);
+              }}
+            />
+          )}
           {loading ? (<p className="py-16 text-center text-sm text-[var(--dim)]">読み込み中…</p>) : loadError ? (<p role="alert" className="py-16 text-center text-sm text-[var(--warn)]">読み込めませんでした。通信状態を確認して、もう一度開いてください。</p>) : page === "settings" ? (
             <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
               <div className="flex items-center gap-2">
                 <button type="button" onClick={() => setPage("home")} className="inline-flex items-center gap-1 rounded-full bg-[var(--surface)] px-3 py-2 text-sm font-bold ring-1 ring-[var(--border)]"><ArrowLeft size={15}/> ホーム</button>
               </div>
-              <SettingsTab facilityName={settings.data?.facilityName ?? ""} contactText={settings.data?.contactText ?? ""} usePhotos={settings.data?.usePhotos ?? true} userEmail={userEmail} onLogout={onLogout} />
+              <SettingsTab facilityName={settings.data?.facilityName ?? ""} contactText={settings.data?.contactText ?? ""} usePhotos={settings.data?.usePhotos ?? true} userEmail={userEmail} onLogout={onLogout} billing={billing} billingActions={billingActions} />
             </div>
           ) : page === "home" ? (
             <HomeDashboard issues={issueList} templates={templateList} facilityName={settings.data?.facilityName ?? ""} usePhotos={settings.data?.usePhotos ?? true} searchQuery={searchQuery} onOpenIssue={openIssue} onQuickAction={handleQuick} onSelectTemplate={() => goWorkspace("template")} onRequestDeleteIssue={requestDeleteIssue} onRequestDeleteTemplate={requestDeleteTemplate} />

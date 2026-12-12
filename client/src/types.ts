@@ -189,6 +189,47 @@ export type AiSettingsResult = {
   };
 };
 
+export type BillingStatus =
+  | "trialing"
+  | "active"
+  | "past_due"
+  | "canceled"
+  | "unpaid"
+  | "expired";
+
+export type BillingPlan = "monthly" | "yearly";
+
+export type BannerLevel =
+  | "trial_30d"
+  | "trial_7d"
+  | "trial_today"
+  | "past_due"
+  | "cancel_scheduled"
+  | null;
+
+export type BillingSuspendReason =
+  | "trial_expired"
+  | "canceled"
+  | "unpaid"
+  | null;
+
+export type BillingSummary = {
+  status: BillingStatus;
+  effectiveStatus: BillingStatus;
+  accessAllowed: boolean;
+  isExempt: boolean;
+  trialStartedAt: number;
+  trialEndsAt: number;
+  daysRemaining: number;
+  plan: BillingPlan | null;
+  currentPeriodEnd: number | null;
+  cancelAtPeriodEnd: boolean;
+  hasStripeCustomer: boolean;
+  bannerLevel: BannerLevel;
+  showBanner: boolean;
+  suspendReason: BillingSuspendReason;
+};
+
 export type BackupPayload = {
   version: 1;
   app: string;

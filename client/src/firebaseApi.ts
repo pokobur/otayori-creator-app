@@ -4,6 +4,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  onSnapshot,
   query,
   runTransaction,
   setDoc,
@@ -41,6 +42,8 @@ import {
   type AiProvider,
   type AiSettingsResult,
   type BackupPayload,
+  type BillingPlan,
+  type BillingSummary,
   type Birthday,
   type Block,
   type CaptionSuggestion,
@@ -426,6 +429,21 @@ async function callFn<Req, Res>(
     return res.data;
   } catch (err) {
     throw callableErrorMessage(err, fallbackError);
+  }
+}
+
+async function callBillingFn<Req, Res>(
+  name: string,
+  payload: Req,
+  genericError: string,
+): Promise<Res> {
+  try {
+    requireUid();
+    const fn = httpsCallable<Req, Res>(functions, name);
+    const res = await fn(payload);
+    return res.data;
+  } catch {
+    throw new Error(genericError);
   }
 }
 
@@ -1547,6 +1565,59 @@ export const firebaseApi = {
       },
     };
   },
+
+  async ensureBillingAccount(): Promise<BillingSummary> {
+    return callBillingFn<Record<string, never>, BillingSummary>(
+      "ensureBillingAccount",
+      {},
+      "利用状況を確認できませんでした。時間をおいて再度お試しください。",
+    );
+  },
+
+  async createCheckoutSession(args: {
+    plan: BillingPlan;
+    returnOrigin?: string;
+  }): Promise<{ url: string }> {
+    return callBillingFn<
+      { plan: BillingPlan; returnOrigin?: string },
+      { url: string }
+    >(
+      "createCheckoutSession",
+      args,
+      "お申し込みページを開けませんでした。時間をおいて再度お試しください。",
+    );
+  },
+
+  async createBillingPortalSession(args?: {
+    returnOrigin?: string;
+  }): Promise<{ url: string }> {
+    return callBillingFn<{ returnOrigin?: string }, { url: string }>(
+      "createBillingPortalSession",
+      args ?? {},
+      "契約管理ページを開けませんでした。時間をおいて再度お試しください。",
+    );
+  },
 };
+
+export function subscribeBillingDoc(
+  uid: string,
+  onChange: () => void,
+): () => void {
+  const ref = doc(db, "users", uid, "billing", "status");
+  let first = true;
+  return onSnapshot(
+    ref,
+    () => {
+      if (first) {
+        first = false;
+        return;
+      }
+      onChange();
+    },
+    () => {
+      // Ignore transient listener errors; explicit refresh handles retry.
+    },
+  );
+}
 
 export { AI_DEFAULT_MODELS };
