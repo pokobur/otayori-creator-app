@@ -9,6 +9,7 @@ import {
 import { LogIn, Newspaper, UserPlus } from "lucide-react";
 import { auth } from "./firebase";
 import { clearPhotoDataUrlCache } from "./firebaseApi";
+import { LegalLinks } from "./LegalLinks";
 import { SafeAreaTopScrim, spaceQueryClient } from "./sdk";
 
 function formatAuthError(err: unknown): string {
@@ -251,6 +252,10 @@ export function AuthGate({
               ? "初めて利用する場合は「新規登録」からアカウントを作成してください。"
               : "登録したアカウントのデータは他のアカウントからは閲覧・編集できません。"}
           </p>
+          <LegalLinks
+            centered
+            className="mt-4 border-t border-[var(--border)] pt-4"
+          />
         </div>
       </main>
     </div>

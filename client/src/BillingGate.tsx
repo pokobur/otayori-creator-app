@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { api } from "./api";
 import { subscribeBillingDoc } from "./firebaseApi";
+import { LegalLinks } from "./LegalLinks";
 import { SafeAreaTopScrim } from "./sdk";
 import type { BillingPlan, BillingSummary } from "./types";
 
@@ -301,6 +302,7 @@ export function BillingSettingsSection({
           {actions.billingActionError}
         </p>
       )}
+      <LegalLinks className="pt-1" />
     </section>
   );
 }
@@ -394,6 +396,10 @@ function BillingSuspendedScreen({
                 {actions.billingActionError}
               </p>
             )}
+            <LegalLinks
+              prefixText="お申し込みの前にご確認ください："
+              className="mt-3"
+            />
           </div>
 
           <div className="mt-6 flex flex-col gap-3 border-t border-[var(--border)] pt-5">
