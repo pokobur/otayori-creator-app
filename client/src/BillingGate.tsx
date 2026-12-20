@@ -6,6 +6,7 @@ import {
   Download,
   ExternalLink,
   LogOut,
+  Mail,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
@@ -204,6 +205,89 @@ export function BillingBanner({
   );
 }
 
+function DevTestReminderMailBox() {
+  const [toEmail, setToEmail] = useState("");
+  const [milestone, setMilestone] = useState<"d30" | "d7" | "d0">("d7");
+  const [sending, setSending] = useState(false);
+  const [resultMsg, setResultMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const handleSend = async () => {
+    setErrorMsg(null);
+    setResultMsg(null);
+    setSending(true);
+    try {
+      const trimmed = toEmail.trim();
+      const res = await api.sendTestReminderEmail({
+        ...(trimmed ? { toEmail: trimmed } : {}),
+        milestone,
+      });
+      setResultMsg(
+        `テストメールを送信しました（種別: ${res.milestone}${res.messageId ? ` / 受付ID: ${res.messageId}` : ""}）。受信トレイをご確認ください。`,
+      );
+    } catch {
+      setErrorMsg(
+        "テストメールの送信に失敗しました。宛先アドレスや設定をご確認ください。",
+      );
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <div className="rounded-[var(--radius)] border border-dashed border-[var(--border)] bg-[var(--surface-alt)]/60 p-4 text-xs">
+      <div className="flex items-center gap-1.5 font-bold text-[var(--text)]">
+        <Mail size={15} className="text-[var(--accent)]" />
+        <span>開発者向け：案内メールテスト送信（Resend）</span>
+      </div>
+      <p className="mt-1 leading-relaxed text-[var(--dim)]">
+        開発者免除アカウント専用です。任意の宛先へトライアル終了案内メールを1通テスト送信します（課金状態や送信済みフラグは変更しません）。
+      </p>
+      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+        <input
+          type="email"
+          value={toEmail}
+          onChange={(e) => setToEmail(e.target.value)}
+          placeholder="確認用メールアドレス（空欄でログイン中メール）"
+          aria-label="テスト送信先のメールアドレス"
+          className="min-w-[220px] flex-1 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-sm text-[var(--text)]"
+        />
+        <select
+          aria-label="案内メールの種別"
+          value={milestone}
+          onChange={(e) =>
+            setMilestone(e.target.value as "d30" | "d7" | "d0")
+          }
+          className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-sm text-[var(--text)]"
+        >
+          <option value="d30">30日前案内</option>
+          <option value="d7">7日前案内</option>
+          <option value="d0">当日案内</option>
+        </select>
+        <button
+          type="button"
+          disabled={sending}
+          onClick={() => void handleSend()}
+          className="inline-flex items-center gap-1.5 rounded-[var(--radius)] bg-[var(--accent)] px-3.5 py-1.5 text-sm font-bold text-white disabled:opacity-50"
+        >
+          <Mail size={14} />
+          {sending ? "送信中…" : "テストメールを送信"}
+        </button>
+      </div>
+      {resultMsg && (
+        <p role="status" className="mt-2 font-bold text-[var(--accent)]">
+          {resultMsg}
+        </p>
+      )}
+      {errorMsg && (
+        <p role="alert" className="mt-2 font-bold text-[var(--warn)]">
+          {errorMsg}
+        </p>
+      )}
+    </div>
+  );
+}
+
 export function BillingSettingsSection({
   billing,
   actions,
@@ -296,6 +380,8 @@ export function BillingSettingsSection({
           onSelectPlan={(plan) => void actions.startCheckout(plan)}
         />
       )}
+
+      {billing.isExempt && <DevTestReminderMailBox />}
 
       {actions.billingActionError && (
         <p role="alert" className="text-sm font-bold text-[var(--warn)]">
@@ -391,7 +477,9 @@ function BillingSuspendedScreen({
               busyAction={actions.busyAction}
               onSelectPlan={(plan) => void actions.startCheckout(plan)}
             />
-            {actions.billingActionError && (
+            {billing.isExempt && <DevTestReminderMailBox />}
+
+      {actions.billingActionError && (
               <p role="alert" className="mt-3 text-sm font-bold text-[var(--warn)]">
                 {actions.billingActionError}
               </p>

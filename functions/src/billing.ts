@@ -9,22 +9,26 @@ import { logger } from "firebase-functions/v2";
 import { HttpsError, onCall, onRequest } from "firebase-functions/v2/https";
 import { onSchedule } from "firebase-functions/v2/scheduler";
 import { defineSecret } from "firebase-functions/params";
-import nodemailer, { type TransportOptions } from "nodemailer";
 import Stripe from "stripe";
 import { z } from "zod";
 import {
   APP_IDENTIFIER,
   APP_PUBLIC_URL,
+  DEFAULT_MAIL_FROM,
   buildReminderEmailContent,
+  buildTestReminderEmailContent,
   classifyWebhookApp,
   createInitialTrialDoc,
+  endOfJstDayMs,
   evaluateBillingAccess,
+  isRetryableMailHttpStatus,
   selectReminderMilestone,
   validateSecretPrefix,
   type BillingDoc,
   type BillingPlan,
   type BillingStatus,
   type BillingSummary,
+  type ReminderMilestone,
 } from "./billingCore.js";
 
 function getDb() {
@@ -35,10 +39,11 @@ export const STRIPE_SECRET_KEY = defineSecret("STRIPE_SECRET_KEY");
 export const STRIPE_WEBHOOK_SECRET = defineSecret("STRIPE_WEBHOOK_SECRET");
 export const STRIPE_PRICE_MONTHLY = defineSecret("STRIPE_PRICE_MONTHLY");
 export const STRIPE_PRICE_YEARLY = defineSecret("STRIPE_PRICE_YEARLY");
-export const SMTP_URL = defineSecret("SMTP_URL");
+export const RESEND_API_KEY = defineSecret("RESEND_API_KEY");
 export const SMTP_FROM = defineSecret("SMTP_FROM");
 
 const FUNCTION_REGION = "asia-northeast1";
+const RESEND_API_URL = "https://api.resend.com/emails";
 
 const GENERIC_STATUS_ERROR =
   "ご利用状況を確認できませんでした。時間をおいて再度お試しください。";
@@ -46,6 +51,8 @@ const GENERIC_CHECKOUT_ERROR =
   "お申し込みページの準備に失敗しました。時間をおいて再度お試しください。";
 const GENERIC_PORTAL_ERROR =
   "契約管理ページの準備に失敗しました。時間をおいて再度お試しください。";
+const GENERIC_TEST_MAIL_ERROR =
+  "テストメールの送信に失敗しました。時間をおいて再度お試しください。";
 
 function readSecretStrict(
   secretName: string,
@@ -879,14 +886,82 @@ export const stripeWebhook = onRequest(
   },
 );
 
-function buildSmtpTransport(rawUrl: string) {
-  const trimmed = rawUrl.trim();
-  if (!trimmed || trimmed === "queue-only") return null;
-  if (trimmed.startsWith("{")) {
-    const parsed = JSON.parse(trimmed) as TransportOptions;
-    return nodemailer.createTransport(parsed);
+async function sendEmailViaResend(args: {
+  apiKey: string;
+  from: string;
+  to: string;
+  subject: string;
+  text: string;
+  maxAttempts?: number;
+}): Promise<{ messageId: string }> {
+  const maxAttempts = Math.max(1, args.maxAttempts ?? 3);
+  let lastError: Error | null = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const resp = await fetch(RESEND_API_URL, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${args.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          from: args.from,
+          to: [args.to],
+          subject: args.subject,
+          text: args.text,
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+
+      const bodyText = await resp.text();
+      let parsed: { id?: unknown; message?: unknown; name?: unknown } | null = null;
+      if (bodyText) {
+        try {
+          parsed = JSON.parse(bodyText) as {
+            id?: unknown;
+            message?: unknown;
+            name?: unknown;
+          };
+        } catch {
+          parsed = null;
+        }
+      }
+
+      if (resp.ok) {
+        return { messageId: typeof parsed?.id === "string" ? parsed.id : "" };
+      }
+
+      const detail =
+        typeof parsed?.message === "string"
+          ? parsed.message
+          : bodyText.slice(0, 300);
+      const err = new Error(`Resend HTTP ${resp.status}: ${detail}`);
+      lastError = err;
+
+      if (!isRetryableMailHttpStatus(resp.status) || attempt >= maxAttempts) {
+        throw err;
+      }
+    } catch (err) {
+      const e = err instanceof Error ? err : new Error(String(err));
+      lastError = e;
+      if (attempt >= maxAttempts) {
+        throw e;
+      }
+      // Also avoid retrying non-retryable HTTP errors thrown inside try
+      if (e.message.startsWith("Resend HTTP ")) {
+        const statusMatch = /^Resend HTTP (\d+):/.exec(e.message);
+        const statusCode = statusMatch ? Number(statusMatch[1]) : 0;
+        if (statusCode > 0 && !isRetryableMailHttpStatus(statusCode)) {
+          throw e;
+        }
+      }
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, attempt * 1500));
   }
-  return nodemailer.createTransport(trimmed);
+
+  throw lastError ?? new Error("Resend delivery failed");
 }
 
 export async function runDailyTrialReminderSweep(nowMs = Date.now()): Promise<{
@@ -896,16 +971,27 @@ export async function runDailyTrialReminderSweep(nowMs = Date.now()): Promise<{
   skippedExempt: number;
   failed: number;
 }> {
+  const apiKey = readSecretStrict(
+    "RESEND_API_KEY",
+    RESEND_API_KEY.value(),
+    "re_",
+  );
+  if (!apiKey) {
+    return {
+      checked: 0,
+      expiredMarked: 0,
+      queuedOrSent: 0,
+      skippedExempt: 0,
+      failed: 0,
+    };
+  }
+
+  const mailFrom = SMTP_FROM.value().trim() || DEFAULT_MAIL_FROM;
   const exemptSet = await getExemptUids();
   const snap = await getDb()
     .collectionGroup("billing")
     .where("status", "==", "trialing")
     .get();
-
-  const smtpUrlRaw = SMTP_URL.value().trim();
-  const smtpFrom =
-    SMTP_FROM.value().trim() || "otayori@otayori-creator-app.plyo.blog";
-  const transporter = buildSmtpTransport(smtpUrlRaw);
 
   let checked = 0;
   let expiredMarked = 0;
@@ -966,24 +1052,10 @@ export async function runDailyTrialReminderSweep(nowMs = Date.now()): Promise<{
       .collection("billing_mail_queue")
       .doc(`${uid}_${milestone}`);
 
-    if (!transporter) {
-      await queueRef.set({
-        uid,
-        email,
-        milestone,
-        subject: mail.subject,
-        text: mail.text,
-        status: "queued",
-        trialEndsAt: row.trialEndsAt,
-        createdAt: nowMs,
-      });
-      queuedOrSent += 1;
-      continue;
-    }
-
     try {
-      await transporter.sendMail({
-        from: smtpFrom,
+      const { messageId } = await sendEmailViaResend({
+        apiKey,
+        from: mailFrom,
         to: email,
         subject: mail.subject,
         text: mail.text,
@@ -994,6 +1066,8 @@ export async function runDailyTrialReminderSweep(nowMs = Date.now()): Promise<{
         milestone,
         subject: mail.subject,
         status: "sent",
+        provider: "resend",
+        messageId,
         trialEndsAt: row.trialEndsAt,
         sentAt: Date.now(),
       });
@@ -1003,7 +1077,7 @@ export async function runDailyTrialReminderSweep(nowMs = Date.now()): Promise<{
       logger.error("sendTrialReminderEmails delivery failed", {
         uid,
         milestone,
-        error: String(err),
+        error: err instanceof Error ? err.message : String(err),
       });
       await docSnap.ref.update({
         [`reminderSent.${milestone}`]: FieldValue.delete(),
@@ -1015,6 +1089,7 @@ export async function runDailyTrialReminderSweep(nowMs = Date.now()): Promise<{
         milestone,
         subject: mail.subject,
         status: "failed",
+        provider: "resend",
         errorMessage: err instanceof Error ? err.message : String(err),
         trialEndsAt: row.trialEndsAt,
         failedAt: Date.now(),
@@ -1030,10 +1105,97 @@ export const sendTrialReminderEmails = onSchedule(
     region: FUNCTION_REGION,
     schedule: "0 9 * * *",
     timeZone: "Asia/Tokyo",
-    secrets: [SMTP_URL, SMTP_FROM],
+    secrets: [RESEND_API_KEY, SMTP_FROM],
   },
   async () => {
     const stats = await runDailyTrialReminderSweep(Date.now());
     logger.info("Daily trial reminder sweep finished", stats);
+  },
+);
+
+export const sendTestReminderEmail = onCall(
+  {
+    region: FUNCTION_REGION,
+    cors: true,
+    secrets: [RESEND_API_KEY, SMTP_FROM],
+  },
+  async (request) => {
+    const uid = request.auth?.uid;
+    if (!uid) {
+      throw new HttpsError("unauthenticated", "ログインが必要です。");
+    }
+
+    const exemptSet = await getExemptUids();
+    if (!exemptSet.has(uid)) {
+      throw new HttpsError("permission-denied", "この機能は利用できません。");
+    }
+
+    try {
+      const parsed = z
+        .object({
+          toEmail: z.preprocess(
+            (v) => (typeof v === "string" && v.trim() === "" ? undefined : v),
+            z.string().trim().email().max(200).optional(),
+          ),
+          milestone: z.enum(["d30", "d7", "d0"]).optional(),
+        })
+        .safeParse(request.data ?? {});
+      if (!parsed.success) {
+        logger.warn("sendTestReminderEmail invalid request", { uid });
+        throw new HttpsError("internal", GENERIC_TEST_MAIL_ERROR);
+      }
+
+      const apiKey = readSecretStrict(
+        "RESEND_API_KEY",
+        RESEND_API_KEY.value(),
+        "re_",
+      );
+      if (!apiKey) {
+        throw new HttpsError("internal", GENERIC_TEST_MAIL_ERROR);
+      }
+
+      const tokenEmail =
+        typeof request.auth?.token?.email === "string"
+          ? request.auth.token.email
+          : undefined;
+      const toEmail =
+        parsed.data.toEmail || (await resolveUserEmail(uid, tokenEmail));
+      if (!toEmail) {
+        logger.warn("sendTestReminderEmail missing recipient email", { uid });
+        throw new HttpsError("internal", GENERIC_TEST_MAIL_ERROR);
+      }
+
+      const milestone: ReminderMilestone = parsed.data.milestone ?? "d7";
+      const now = Date.now();
+      const offsetDays = milestone === "d30" ? 30 : milestone === "d7" ? 7 : 0;
+      const syntheticEndsAt = endOfJstDayMs(now + offsetDays * 86_400_000);
+      const mailFrom = SMTP_FROM.value().trim() || DEFAULT_MAIL_FROM;
+      const mail = buildTestReminderEmailContent(
+        milestone,
+        syntheticEndsAt,
+        APP_PUBLIC_URL,
+      );
+
+      const { messageId } = await sendEmailViaResend({
+        apiKey,
+        from: mailFrom,
+        to: toEmail,
+        subject: mail.subject,
+        text: mail.text,
+        maxAttempts: 2,
+      });
+
+      logger.info("sendTestReminderEmail sent", { uid, milestone, messageId });
+      return { ok: true as const, messageId, milestone };
+    } catch (err) {
+      logger.error("sendTestReminderEmail failed", {
+        uid,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      if (err instanceof HttpsError && err.code === "internal") {
+        throw err;
+      }
+      throw new HttpsError("internal", GENERIC_TEST_MAIL_ERROR);
+    }
   },
 );

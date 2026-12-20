@@ -69,6 +69,12 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 export const APP_IDENTIFIER = "otayori-creator-app";
 export const APP_PUBLIC_URL = "https://otayori-creator-app.plyo.blog/";
 export const TRIAL_DURATION_MONTHS = 6;
+export const DEFAULT_MAIL_FROM = "おたより生成アプリ <noreply@mail.plyo.blog>";
+
+/** Returns true when a mail API HTTP status should be retried transiently. */
+export function isRetryableMailHttpStatus(status: number): boolean {
+  return status === 429 || status >= 500;
+}
 
 export type SecretValidationResult =
   | { ok: true; value: string }
@@ -431,4 +437,21 @@ export function buildReminderEmailContent(
   ].join("\n");
 
   return { subject, text };
+}
+
+/** Builds a clearly marked test email wrapping the trial reminder body. */
+export function buildTestReminderEmailContent(
+  milestone: ReminderMilestone,
+  trialEndsAt: number,
+  appUrl = APP_PUBLIC_URL,
+): { subject: string; text: string } {
+  const base = buildReminderEmailContent(milestone, trialEndsAt, appUrl);
+  return {
+    subject: `[テスト送信] ${base.subject}`,
+    text: [
+      "※これはおたより工房のトライアル終了案内メールのテスト送信です。",
+      "",
+      base.text,
+    ].join("\n"),
+  };
 }

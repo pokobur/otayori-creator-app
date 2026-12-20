@@ -1597,6 +1597,20 @@ export const firebaseApi = {
       "契約管理ページを開けませんでした。時間をおいて再度お試しください。",
     );
   },
+
+  async sendTestReminderEmail(args?: {
+    toEmail?: string;
+    milestone?: "d30" | "d7" | "d0";
+  }): Promise<{ ok: true; messageId: string; milestone: "d30" | "d7" | "d0" }> {
+    return callBillingFn<
+      { toEmail?: string; milestone?: "d30" | "d7" | "d0" },
+      { ok: true; messageId: string; milestone: "d30" | "d7" | "d0" }
+    >(
+      "sendTestReminderEmail",
+      args ?? {},
+      "テストメールの送信に失敗しました。時間をおいて再度お試しください。",
+    );
+  },
 };
 
 export function subscribeBillingDoc(

@@ -1076,6 +1076,7 @@ export {
   createBillingPortalSession,
   createCheckoutSession,
   ensureBillingAccount,
+  sendTestReminderEmail,
   sendTrialReminderEmails,
   stripeWebhook,
 } from "./billing.js";
