@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim, actionFields } from "./sdk";
 import { preparePhotoAssets } from "./photoAssets";
+import { validateNewIssueInput } from "./issueFormUtils";
 import {
 ArrowDown,
 ArrowLeft,
@@ -203,70 +204,129 @@ function ErrorNote({ message }: { message: string | null }) {
 
 /* ---------------- Issue creation ---------------- */
 
-function NewIssueForm({ onCreated }: { onCreated: (id: number) => void }) {
+function NewIssueForm({
+  issues,
+  onCreated,
+  onOpenExisting,
+}: {
+  issues: Issue[];
+  onCreated: (id: number) => void;
+  onOpenExisting: (id: number) => void;
+}) {
   const queryClient = useQueryClient();
   const now = new Date();
-  const [year, setYear] = useState(now.getFullYear());
-  const [month, setMonth] = useState(now.getMonth() + 1);
+  const [yearInput, setYearInput] = useState(String(now.getFullYear()));
+  const [monthInput, setMonthInput] = useState(String(now.getMonth() + 1));
   const [error, setError] = useState<string | null>(null);
+  const [duplicateIssue, setDuplicateIssue] = useState<Issue | null>(null);
   const create = useMutation({
-    mutationFn: async () => api.createIssue({ year, month }),
+    mutationFn: async (vars: { year: number; month: number }) =>
+      api.createIssue(vars),
     onSuccess: async (res) => {
       await queryClient.invalidateQueries({ queryKey: ["issues"] });
       onCreated(res.issue.id);
     },
-    onError: (e) => setError(e instanceof Error ? e.message : "作成できませんでした"),
+    onError: (e, vars) => {
+      const msg = e instanceof Error ? e.message : "作成できませんでした";
+      setError(msg);
+      const matched =
+        issues.find((i) => i.year === vars.year && i.month === vars.month) ??
+        null;
+      setDuplicateIssue(matched);
+    },
   });
   return (
     <form
-      className="flex flex-wrap items-end gap-2"
+      noValidate
+      className="flex flex-col gap-3"
       onSubmit={(e: FormEvent) => {
         e.preventDefault();
         setError(null);
-        create.mutate();
+        setDuplicateIssue(null);
+        const validation = validateNewIssueInput(yearInput, monthInput, issues);
+        if (!validation.ok) {
+          setError(validation.message);
+          setDuplicateIssue(validation.duplicateIssue);
+          return;
+        }
+        create.mutate({ year: validation.year, month: validation.month });
       }}
     >
-      <label className="flex flex-col gap-1 text-sm text-[var(--dim)]">
-        年
-        <input
-          {...FIELDS.createIssue.year}
-          type="number"
-          aria-label="年"
-          value={year}
-          onChange={(e) => setYear(Number(e.target.value))}
-          className="w-24 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-[var(--text)]"
-        />
-      </label>
-      <label className="flex flex-col gap-1 text-sm text-[var(--dim)]">
-        月
-        <select
-          aria-label="月"
-          value={month}
-          onChange={(e) => setMonth(Number(e.target.value))}
-          className="w-20 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-[var(--text)]"
+      <div className="flex flex-wrap items-end gap-2">
+        <label className="flex flex-col gap-1 text-sm text-[var(--dim)]">
+          年
+          <input
+            {...FIELDS.createIssue.year}
+            type="number"
+            aria-label="年"
+            placeholder="例：2026"
+            value={yearInput}
+            onChange={(e) => {
+              setYearInput(e.target.value);
+              setError(null);
+              setDuplicateIssue(null);
+            }}
+            className="w-24 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-[var(--text)]"
+          />
+        </label>
+        <label className="flex flex-col gap-1 text-sm text-[var(--dim)]">
+          月
+          <select
+            aria-label="月"
+            value={monthInput}
+            onChange={(e) => {
+              setMonthInput(e.target.value);
+              setError(null);
+              setDuplicateIssue(null);
+            }}
+            className="w-24 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-[var(--text)]"
+          >
+            <option value="">月を選ぶ</option>
+            {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
+              <option key={m} value={String(m)}>
+                {m}月
+              </option>
+            ))}
+          </select>
+        </label>
+        <button
+          type="submit"
+          disabled={create.isPending}
+          className="inline-flex items-center gap-1 rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2 text-sm font-bold text-white disabled:opacity-50"
         >
-          {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
-            <option key={m} value={m}>
-              {m}月
-            </option>
-          ))}
-        </select>
-      </label>
-      <button
-        type="submit"
-        disabled={create.isPending}
-        className="inline-flex items-center gap-1 rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2 text-sm font-bold text-white disabled:opacity-50"
-      >
-        <Plus size={16} /> 号を作る
-      </button>
-      <ErrorNote message={error} />
+          <Plus size={16} /> 号を作る
+        </button>
+      </div>
+      {error && (
+        <div
+          role="alert"
+          className="rounded-xl border border-[var(--danger-border)] bg-[var(--danger-soft)] p-3 text-sm text-[var(--danger)]"
+        >
+          <p className="font-bold leading-relaxed">{error}</p>
+          {duplicateIssue && (
+            <button
+              type="button"
+              onClick={() => onOpenExisting(duplicateIssue.id)}
+              className="mt-2.5 inline-flex items-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:opacity-95"
+            >
+              {formatIssueName(duplicateIssue)}を開く <ChevronRight size={14} />
+            </button>
+          )}
+        </div>
+      )}
     </form>
   );
 }
 
 /* ---------------- Materials: memos & photos ---------------- */
 
-function MemoRow({ memo }: { memo: Memo }) {
+function MemoRow({
+  memo,
+  onDeleted,
+}: {
+  memo: Memo;
+  onDeleted?: () => void;
+}) {
   const queryClient = useQueryClient();
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState(memo.text);
@@ -289,7 +349,10 @@ function MemoRow({ memo }: { memo: Memo }) {
   });
   const remove = useMutation({
     mutationFn: async () => api.deleteMemo({ id: memo.id }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["memos"] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["memos"] });
+      onDeleted?.();
+    },
     onError: (e) => setError(e instanceof Error ? e.message : "削除できませんでした"),
   });
   if (editing) {
@@ -395,7 +458,15 @@ function MemoRow({ memo }: { memo: Memo }) {
   );
 }
 
-function PhotoCard({ photo, aiReady }: { photo: Photo; aiReady: boolean }) {
+function PhotoCard({
+  photo,
+  aiReady,
+  onDeleted,
+}: {
+  photo: Photo;
+  aiReady: boolean;
+  onDeleted?: () => void;
+}) {
   const queryClient = useQueryClient();
   const [caption, setCaption] = useState(photo.caption);
   const [itemDate, setItemDate] = useState(photo.itemDate);
@@ -478,7 +549,10 @@ function PhotoCard({ photo, aiReady }: { photo: Photo; aiReady: boolean }) {
   });
   const remove = useMutation({
     mutationFn: async () => api.deletePhoto({ id: photo.id }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["photos"] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["photos"] });
+      onDeleted?.();
+    },
     onError: (e) => setError(e instanceof Error ? e.message : "削除できませんでした"),
   });
 
@@ -722,14 +796,30 @@ function PhotoCard({ photo, aiReady }: { photo: Photo; aiReady: boolean }) {
   );
 }
 
-function MaterialsTab({ issue, usePhotos }: { issue: Issue; usePhotos: boolean }) {
+function MaterialsTab({
+  issue,
+  usePhotos,
+  onGoDraft,
+}: {
+  issue: Issue;
+  usePhotos: boolean;
+  onGoDraft?: () => void;
+}) {
   const queryClient = useQueryClient();
   const [memoText, setMemoText] = useState("");
   const [memoDate, setMemoDate] = useState(todayIsoDate);
   const [memoError, setMemoError] = useState<string | null>(null);
   const [photoError, setPhotoError] = useState<string | null>(null);
+  const [deletedNotice, setDeletedNotice] = useState<{
+    kind: "memo" | "photo";
+    seq: number;
+  } | null>(null);
   const [uploading, setUploading] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setDeletedNotice(null);
+  }, [issue.id]);
 
   const memos = useQuery({
     queryKey: ["memos", issue.id],
@@ -839,12 +929,51 @@ function MaterialsTab({ issue, usePhotos }: { issue: Issue; usePhotos: boolean }
           </div>
           <ErrorNote message={memoError} />
         </form>
+        {deletedNotice?.kind === "memo" && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--warn)]/40 bg-[var(--apricot-soft)] px-3.5 py-2.5 text-xs text-[var(--text)]"
+          >
+            <p className="leading-relaxed">
+              <span className="font-bold">メモを削除しました。</span>
+              保存済みの本文には、削除した素材の内容が残っている可能性があります。本文を確認してください。
+            </p>
+            <div className="flex items-center gap-2">
+              {onGoDraft && (
+                <button
+                  type="button"
+                  onClick={onGoDraft}
+                  className="inline-flex items-center gap-1 rounded-full bg-[var(--accent)] px-3 py-1 font-bold text-white"
+                >
+                  本文を確認する <ChevronRight size={13} />
+                </button>
+              )}
+              <button
+                type="button"
+                aria-label="案内を閉じる"
+                onClick={() => setDeletedNotice(null)}
+                className="rounded-full p-1 text-[var(--dim)] hover:bg-black/5"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+        )}
         {memos.isPending ? (
           <p className="text-sm text-[var(--dim)]">読み込み中…</p>
         ) : memos.data && memos.data.memos.length > 0 ? (
           <ul className="flex flex-col gap-2">
             {memos.data.memos.map((m) => (
-              <MemoRow key={m.id} memo={m} />
+              <MemoRow
+                key={m.id}
+                memo={m}
+                onDeleted={() =>
+                  setDeletedNotice((prev) => ({
+                    kind: "memo",
+                    seq: (prev?.seq ?? 0) + 1,
+                  }))
+                }
+              />
             ))}
           </ul>
         ) : (
@@ -877,12 +1006,52 @@ function MaterialsTab({ issue, usePhotos }: { issue: Issue; usePhotos: boolean }
             </button>
           </div>
           <ErrorNote message={photoError} />
+          {deletedNotice?.kind === "photo" && (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--warn)]/40 bg-[var(--apricot-soft)] px-3.5 py-2.5 text-xs text-[var(--text)]"
+            >
+              <p className="leading-relaxed">
+                <span className="font-bold">写真を削除しました。</span>
+                保存済みの本文には、削除した素材の内容が残っている可能性があります。本文を確認してください。
+              </p>
+              <div className="flex items-center gap-2">
+                {onGoDraft && (
+                  <button
+                    type="button"
+                    onClick={onGoDraft}
+                    className="inline-flex items-center gap-1 rounded-full bg-[var(--accent)] px-3 py-1 font-bold text-white"
+                  >
+                    本文を確認する <ChevronRight size={13} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  aria-label="案内を閉じる"
+                  onClick={() => setDeletedNotice(null)}
+                  className="rounded-full p-1 text-[var(--dim)] hover:bg-black/5"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            </div>
+          )}
           {photos.isPending ? (
             <p className="text-sm text-[var(--dim)]">読み込み中…</p>
           ) : photos.data && photos.data.photos.length > 0 ? (
             <div className="grid grid-cols-1 gap-3 min-[520px]:grid-cols-2 sm:grid-cols-3">
               {photos.data.photos.map((p) => (
-                <PhotoCard key={p.id} photo={p} aiReady={aiReady} />
+                <PhotoCard
+                  key={p.id}
+                  photo={p}
+                  aiReady={aiReady}
+                  onDeleted={() =>
+                    setDeletedNotice((prev) => ({
+                      kind: "photo",
+                      seq: (prev?.seq ?? 0) + 1,
+                    }))
+                  }
+                />
               ))}
             </div>
           ) : (
@@ -2884,6 +3053,7 @@ function TemplateTab({
   draft,
   onChangeDraft,
   onRequestDeleteTemplate,
+  requestedTemplate,
 }: {
   issue: Issue;
   issues: Issue[];
@@ -2892,11 +3062,13 @@ function TemplateTab({
   draft: TemplateDraft | null;
   onChangeDraft: (d: TemplateDraft | null) => void;
   onRequestDeleteTemplate: (template: Template) => void;
+  requestedTemplate?: { id: number; seq: number } | null;
 }) {
   const queryClient = useQueryClient();
   const [selectedId, setSelectedId] = useState<number | null>(
-    draft?.templateId ?? issue.templateId,
+    requestedTemplate?.id ?? draft?.templateId ?? issue.templateId,
   );
+  const lastHandledReqSeqRef = useRef<number>(requestedTemplate?.seq ?? 0);
   const selected = templates.find((t) => t.id === selectedId) ?? templates[0] ?? null;
   const [name, setName] = useState("");
   const [headerTitle, setHeaderTitle] = useState("");
@@ -3047,6 +3219,18 @@ function TemplateTab({
   }, [invalidateTemplates, onChangeDraft, persistTemplatePayload]);
 
   useEffect(() => () => flushTemplateSave(), [flushTemplateSave]);
+
+  useEffect(() => {
+    if (!requestedTemplate || requestedTemplate.seq === lastHandledReqSeqRef.current) {
+      return;
+    }
+    lastHandledReqSeqRef.current = requestedTemplate.seq;
+    if (requestedTemplate.id !== selectedId) {
+      flushTemplateSave();
+      onChangeDraft(null);
+      setSelectedId(requestedTemplate.id);
+    }
+  }, [requestedTemplate, selectedId, flushTemplateSave, onChangeDraft]);
 
   useEffect(() => {
     if (tplTimerRef.current !== null) {
@@ -5004,6 +5188,30 @@ function HomeDashboard({
         <section aria-label="検索結果" className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
           <h2 className="font-display text-base font-bold text-[var(--accent-strong)]">「{q}」の検索結果</h2>
           <p className="mt-1 text-sm text-[var(--dim)]">号 {searchedIssues.length}件 ・ テンプレート {searchedTemplates.length}件 ・ メモ {searchedMemos.length}件 が見つかりました。下のカードは絞り込み表示になっています。</p>
+          {searchedTemplates.length > 0 && (
+            <ul className="mt-3 flex flex-col gap-2">
+              {searchedTemplates.slice(0, 8).map((t) => (
+                <li key={t.id}>
+                  <button
+                    type="button"
+                    onClick={() => onSelectTemplate(t)}
+                    className="flex w-full items-center gap-2 rounded-xl bg-[var(--surface-alt)] px-3 py-2 text-left text-sm transition hover:bg-[var(--accent-soft)]"
+                  >
+                    <LayoutTemplate size={15} className="shrink-0 text-[var(--accent)]" />
+                    <span className="shrink-0 rounded-full bg-[var(--surface)] px-2 py-0.5 text-xs font-bold text-[var(--dim)]">
+                      テンプレート
+                    </span>
+                    <span className="min-w-0 flex-1 truncate font-bold text-[var(--text)]">
+                      {t.name}
+                    </span>
+                    <span className="inline-flex shrink-0 items-center gap-0.5 text-xs font-bold text-[var(--accent)]">
+                      編集を開く <ChevronRight size={14} />
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
           {searchedMemos.length > 0 && (
             <ul className="mt-3 flex flex-col gap-2">
               {searchedMemos.slice(0, 8).map(({ issue, memo }) => (
@@ -5129,6 +5337,10 @@ export function App({
   const [searchFocused, setSearchFocused] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
   const [templateDraft, setTemplateDraft] = useState<TemplateDraft | null>(null);
+  const [requestedTemplate, setRequestedTemplate] = useState<{
+    id: number;
+    seq: number;
+  } | null>(null);
 
   const settings = useQuery({ queryKey: ["settings"], queryFn: () => api.getSettings({}) });
   const issues = useQuery({ queryKey: ["issues"], queryFn: () => api.listIssues({}) });
@@ -5197,6 +5409,19 @@ export function App({
     setPage("workspace");
     setSearchFocused(false);
   };
+  const openTemplate = (target: Template) => {
+    setRequestedTemplate((prev) => ({
+      id: target.id,
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+    setSearchFocused(false);
+    if (currentIssue) {
+      setTab("template");
+      setPage("workspace");
+    } else {
+      setShowCreate(true);
+    }
+  };
   const goWorkspace = (targetTab: TabKey) => {
     if (currentIssue) {
       setTab(targetTab);
@@ -5247,7 +5472,7 @@ export function App({
                 {searchHits.issues.length===0 && searchHits.templates.length===0 && searchHits.memos.length===0 ? (<p className="px-2 py-3 text-sm text-[var(--dim)]">「{searchQuery.trim()}」に合うものは見つかりませんでした。</p>) : (<div className="flex flex-col gap-3">
                   {searchHits.issues.length>0 && (<div><p className="px-2 text-xs font-bold text-[var(--dim)]">号</p>{searchHits.issues.map((i)=>(<button key={i.id} type="button" onClick={() => { openIssue(i.id, "materials"); setSearchQuery(""); }} className="mt-1 flex w-full items-center gap-2 rounded-xl px-2 py-2 text-left text-sm hover:bg-[var(--surface-alt)]"><CalendarDays size={15} className="text-[var(--accent)]"/><span className="font-bold">{i.year}年{i.month}月号</span><span className="truncate text-[var(--dim)]">{i.issueLabel}</span></button>))}</div>)}
                   {searchHits.memos.length>0 && (<div><p className="px-2 text-xs font-bold text-[var(--dim)]">素材メモ</p>{searchHits.memos.slice(0,6).map(({issue,memo})=>(<button key={memo.id} type="button" onClick={() => { openIssue(issue.id, "materials"); setSearchQuery(""); }} className="mt-1 flex w-full items-center gap-2 rounded-xl px-2 py-2 text-left text-sm hover:bg-[var(--surface-alt)]"><NotebookPen size={15} className="shrink-0 text-[var(--accent)]"/><span className="shrink-0 font-bold">{issue.month}月号</span><span className="min-w-0 truncate">{memo.text}</span></button>))}</div>)}
-                  {searchHits.templates.length>0 && (<div><p className="px-2 text-xs font-bold text-[var(--dim)]">テンプレート</p>{searchHits.templates.map((t)=>(<button key={t.id} type="button" onClick={() => { if(currentIssue) openIssue(currentIssue.id, "template"); setSearchQuery(""); }} className="mt-1 flex w-full items-center gap-2 rounded-xl px-2 py-2 text-left text-sm hover:bg-[var(--surface-alt)]"><LayoutTemplate size={15} className="text-[var(--accent)]"/><span className="font-bold">{t.name}</span></button>))}</div>)}
+                  {searchHits.templates.length>0 && (<div><p className="px-2 text-xs font-bold text-[var(--dim)]">テンプレート</p>{searchHits.templates.map((t)=>(<button key={t.id} type="button" onClick={() => { openTemplate(t); setSearchQuery(""); }} className="mt-1 flex w-full items-center gap-2 rounded-xl px-2 py-2 text-left text-sm hover:bg-[var(--surface-alt)]"><LayoutTemplate size={15} className="text-[var(--accent)]"/><span className="font-bold">{t.name}</span></button>))}</div>)}
                   <button type="button" onClick={() => { setPage("home"); setSearchFocused(false); }} className="rounded-xl bg-[var(--surface-alt)] px-3 py-2 text-center text-xs font-bold">ホームで絞り込み結果をすべて見る</button>
                 </div>)}
               </div>
@@ -5313,7 +5538,7 @@ export function App({
               <SettingsTab facilityName={settings.data?.facilityName ?? ""} contactText={settings.data?.contactText ?? ""} usePhotos={settings.data?.usePhotos ?? true} userEmail={userEmail} onLogout={onLogout} billing={billing} billingActions={billingActions} />
             </div>
           ) : page === "home" ? (
-            <HomeDashboard issues={issueList} templates={templateList} facilityName={settings.data?.facilityName ?? ""} usePhotos={settings.data?.usePhotos ?? true} searchQuery={searchQuery} onOpenIssue={openIssue} onQuickAction={handleQuick} onSelectTemplate={() => goWorkspace("template")} onRequestDeleteIssue={requestDeleteIssue} onRequestDeleteTemplate={requestDeleteTemplate} />
+            <HomeDashboard issues={issueList} templates={templateList} facilityName={settings.data?.facilityName ?? ""} usePhotos={settings.data?.usePhotos ?? true} searchQuery={searchQuery} onOpenIssue={openIssue} onQuickAction={handleQuick} onSelectTemplate={openTemplate} onRequestDeleteIssue={requestDeleteIssue} onRequestDeleteTemplate={requestDeleteTemplate} />
           ) : currentIssue ? (
             <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
               <div className="flex flex-wrap items-center gap-2">
@@ -5324,10 +5549,10 @@ export function App({
               <nav aria-label="画面の切り替え" className="flex gap-1 overflow-x-auto rounded-full border border-[var(--border)] bg-[var(--surface)] p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                 {TABS.map((t)=>{const Icon=t.icon; const active=tab===t.key; return (<button key={t.key} type="button" aria-pressed={active} onClick={()=>setTab(t.key)} className={`flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-full px-2 py-2 text-[13px] font-bold sm:px-3 sm:text-sm ${active?"bg-[var(--accent)] text-white":"text-[var(--dim)]"}`}><Icon size={15} className="hidden sm:block"/>{t.label}</button>);})}
               </nav>
-              {tab==="materials" && (<MaterialsTab issue={currentIssue} usePhotos={settings.data?.usePhotos ?? true} />)}
+              {tab==="materials" && (<MaterialsTab issue={currentIssue} usePhotos={settings.data?.usePhotos ?? true} onGoDraft={() => setTab("draft")} />)}
               {tab==="draft" && <DraftTab key={currentIssue.id} issue={currentIssue} templates={templateList} usePhotos={settings.data?.usePhotos ?? true} onGoMaterials={() => setTab("materials")} />}
               {tab==="data" && (<DataTab issue={currentIssue} />)}
-              {tab==="template" && (<TemplateTab issue={currentIssue} issues={issueList} templates={templateList} contactText={settings.data?.contactText ?? ""} draft={templateDraft} onChangeDraft={setTemplateDraft} onRequestDeleteTemplate={requestDeleteTemplate} />)}
+              {tab==="template" && (<TemplateTab issue={currentIssue} issues={issueList} templates={templateList} contactText={settings.data?.contactText ?? ""} draft={templateDraft} onChangeDraft={setTemplateDraft} onRequestDeleteTemplate={requestDeleteTemplate} requestedTemplate={requestedTemplate} />)}
               {tab==="preview" && (<PreviewTab issue={currentIssue} templates={templateList} templateDraft={templateDraft} facilityName={settings.data?.facilityName ?? ""} contactText={settings.data?.contactText ?? ""} usePhotos={settings.data?.usePhotos ?? true} onGoTemplate={() => setTab("template")} />)}
             </div>
           ) : (
@@ -5437,7 +5662,7 @@ export function App({
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 p-3 sm:items-center" role="dialog" aria-modal="true" aria-label="新しい号を作る">
           <div className="w-full max-w-md rounded-[24px] bg-[var(--surface)] p-5 shadow-2xl">
             <div className="flex items-start justify-between gap-3"><div><h2 className="font-display text-xl font-black text-[var(--accent-strong)]">新しい号を作る</h2><p className="mt-1 text-sm text-[var(--dim)]">作りたい年と月を選んでください。作った号はホームの「最近の号」に並びます。</p></div><button type="button" aria-label="閉じる" onClick={()=>setShowCreate(false)} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--surface-alt)]"><X size={17}/></button></div>
-            <div className="mt-4"><NewIssueForm onCreated={(id)=>{ setShowCreate(false); openIssue(id, "materials"); }} /></div>
+            <div className="mt-4"><NewIssueForm issues={issueList} onCreated={(id)=>{ setShowCreate(false); openIssue(id, "materials"); }} onOpenExisting={(id)=>{ setShowCreate(false); openIssue(id, "materials"); }} /></div>
             <button type="button" onClick={()=>setShowCreate(false)} className="mt-3 w-full rounded-full border border-[var(--border)] px-4 py-2 text-sm font-bold">やめる</button>
           </div>
         </div>
